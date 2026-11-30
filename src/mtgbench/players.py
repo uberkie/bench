@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import random
 import re
 import time
@@ -668,11 +667,8 @@ def _is_land_name(g, name) -> bool:
 class OpenAIPlayer:
     """OpenAI-compatible chat adapter.
 
-    Environment (constructor arguments win when passed):
-    - OPENAI_BASE_URL (default https://api.openai.com/v1)
-    - OPENAI_API_KEY
-    - OPENAI_MODEL (default gpt-4o-mini)
-    - OPENAI_TIMEOUT (seconds, default 300)
+    The server, model, key, and timeout come from the constructor. `run.py`
+    fills them from bench.toml. Nothing is read from the environment.
 
     A reply that is not a legal action id is retried `retries` times (three
     attempts when retries is 2). One penalty is recorded only after that
@@ -684,18 +680,18 @@ class OpenAIPlayer:
 
     def __init__(
         self,
-        model: str | None = None,
+        model: str = "inkling-mini",
         retries: int = 2,
-        base_url: str | None = None,
-        api_key: str | None = None,
-        timeout: float | None = None,
+        base_url: str = "http://localhost:11434/v1",
+        api_key: str = "local",
+        timeout: float = 300,
         verbose: bool = False,
         announce: bool = False,
     ):
-        self.model = model or os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-        self.base = (base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
-        self.key = os.environ.get("OPENAI_API_KEY", "") if api_key is None else api_key
-        self.timeout = _timeout_seconds(timeout)
+        self.model = model
+        self.base = base_url.rstrip("/")
+        self.key = api_key
+        self.timeout = float(timeout)
         self.verbose = verbose
         self.announce = announce
         self.retries = retries
@@ -706,7 +702,7 @@ class OpenAIPlayer:
     def preflight(self) -> None:
         """One tiny completion so a dead server or a missing model fails immediately."""
         if not self.key:
-            progress("openai preflight failed: OPENAI_API_KEY is not set")
+            progress("openai preflight failed: api_key is empty")
             raise SystemExit(2)
         progress("loading model, first call may take a minute")
         body = json.dumps(
@@ -786,7 +782,7 @@ class OpenAIPlayer:
 
     def _complete(self, prompt: dict, error: str) -> str:
         if not self.key:
-            return "__transport_error__ OPENAI_API_KEY is not set"
+            return "__transport_error__ api_key is empty"
         messages = [
             {"role": "system", "content": "You answer with a single JSON object and nothing else."},
             {"role": "user", "content": json.dumps(prompt)},
@@ -847,19 +843,6 @@ class OpenAIPlayer:
         return None
 
 
-def _timeout_seconds(explicit: float | None) -> float:
-    if explicit is not None:
-        return explicit
-    raw = os.environ.get("OPENAI_TIMEOUT", "300")
-    try:
-        value = float(raw)
-    except ValueError:
-        return 300.0
-    if value <= 0:
-        return 300.0
-    return value
-
-
 def _is_timeout(exc: BaseException) -> bool:
     reason = getattr(exc, "reason", None)
     if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError):
@@ -880,11 +863,28 @@ def _failure_reason(content: str) -> str:
     return f"could not parse a legal action id from: {content!r}"
 
 
-def make_player(name: str, seed: int, model: str | None = None, verbose: bool = False):
+def make_player(
+    name: str,
+    seed: int,
+    *,
+    model: str,
+    base_url: str,
+    api_key: str,
+    timeout: float,
+    verbose: bool = False,
+    announce: bool = False,
+):
     if name == "oracle":
         return OraclePlayer()
     if name == "random":
         return RandomPlayer(seed + 7919)
     if name == "openai":
-        return OpenAIPlayer(model=model, verbose=verbose, announce=True)
+        return OpenAIPlayer(
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            timeout=timeout,
+            verbose=verbose,
+            announce=announce,
+        )
     raise SystemExit(f"unknown player {name}")

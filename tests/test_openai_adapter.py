@@ -189,13 +189,13 @@ def _close(server: ThreadingHTTPServer, thread: threading.Thread) -> None:
     server.server_close()
 
 
-def test_timeout_reads_the_environment(monkeypatch):
-    monkeypatch.delenv("OPENAI_TIMEOUT", raising=False)
+def test_timeout_comes_from_the_constructor():
     player = OpenAIPlayer(api_key="local", base_url="http://127.0.0.1:9/v1")
     assert player.timeout == 300
-    monkeypatch.setenv("OPENAI_TIMEOUT", "12.5")
-    player = OpenAIPlayer(api_key="local", base_url="http://127.0.0.1:9/v1")
+    assert player.model == "inkling-mini"
+    player = OpenAIPlayer(api_key="local", base_url="http://127.0.0.1:9/v1", timeout=12.5, model="other")
     assert player.timeout == 12.5
+    assert player.model == "other"
 
 
 def test_preflight_reports_http_status_and_body(capsys):

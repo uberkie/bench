@@ -120,6 +120,9 @@ OPPONENT_DECK = MONO_RED
 
 POOL = ("eldrazi", "jelly", "heliod", "lightpaws")
 
+# Seeds on which the oracle completes that deck's chain against the scripted bot.
+REFERENCE_SEEDS = {"jelly": 7, "heliod": 10, "lightpaws": 1, "eldrazi": 1}
+
 CHAIN_STEPS: dict[str, tuple[str, ...]] = {
     "eldrazi": (
         "fleshraker_spawn",
