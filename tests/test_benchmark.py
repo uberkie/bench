@@ -1,0 +1,338 @@
+"""Rules, chains, oracle, random baseline, and the Turing puzzle."""
+
+from __future__ import annotations
+
+from mtgbench.actions import act
+from mtgbench.cards import get_card
+from mtgbench.cli import REFERENCE_SEEDS
+from mtgbench.decks import CHAIN_STEPS, DECKS, OPPONENT_DECK, POOL, assert_deck
+from mtgbench.engine import Game
+from mtgbench.players import OraclePlayer, RandomPlayer
+from mtgbench.runner import play_game
+from mtgbench.turing import (
+    FORTY_TWO_TAPE,
+    PROGRAMS,
+    TuringOracle,
+    TuringPuzzle,
+    TuringRandom,
+    card_run,
+    execute,
+    play_turing,
+)
+
+
+def _pump(game: Game, limit: int = 40) -> None:
+    for _ in range(limit):
+        if game.over:
+            return
+        if game.pending:
+            options = game.legal_actions()
+            if any(a.get("result") is not None for a in options):
+                game.apply(max(options, key=lambda a: a.get("result") or -1))
+                continue
+            declined = [a for a in options if a.get("decline")]
+            game.apply(declined[0] if declined else options[0])
+            continue
+        if game.phase in ("main1", "main2") and game.priority == 0 and not game.stack and game.active == 0:
+            return
+        actions = game.legal_actions()
+        if game.phase == "declare_attackers" and not game.combat_locked:
+            game.apply(next(a for a in actions if a.type == "attack"))
+            continue
+        if game.phase == "declare_blockers" and not game.combat_locked:
+            game.apply(next(a for a in actions if a.type == "block"))
+            continue
+        passed = next(a for a in actions if a.type == "pass")
+        game.apply(passed)
+
+
+def _to_end(game: Game) -> None:
+    for _ in range(80):
+        if game.over or "jelly_split" in game.steps_done:
+            return
+        if game.pending:
+            options = game.legal_actions()
+            if any(a.get("result") is not None for a in options):
+                game.apply(max(options, key=lambda a: a.get("result") or -1))
+            elif any("Ozolith" in a.desc for a in options):
+                game.apply(next(a for a in options if a.get("decline")))
+            else:
+                game.apply(options[0])
+            continue
+        actions = game.legal_actions()
+        if game.phase == "declare_attackers" and not game.combat_locked:
+            game.apply(next(a for a in actions if a.type == "attack" and not a.get("attackers")))
+            continue
+        if game.phase == "declare_blockers" and not game.combat_locked:
+            game.apply(next(a for a in actions if a.type == "block"))
+            continue
+        game.apply(next(a for a in actions if a.type == "pass"))
+
+
+def test_decks_are_historic_bo1_lists():
+    for name, cards in DECKS.items():
+        assert_deck(name, cards)
+        assert len(cards) == 60
+    assert len(OPPONENT_DECK) == 60
+    assert_deck("mono_red", OPPONENT_DECK)
+    banned_or_missing = {"Managorger Hydra", "Walking Ballista", "Eldrazi Temple", "Swords to Plowshares"}
+    for cards in list(DECKS.values()) + [OPPONENT_DECK]:
+        assert banned_or_missing.isdisjoint(cards)
+    assert get_card("Managorger Hydra").historic == "not_legal"
+    assert get_card("Walking Ballista").historic == "not_legal"
+    assert get_card("Glaring Fleshraker").historic == "legal"
+    assert get_card("Ochre Jelly").historic == "legal"
+    assert get_card("Hardened Scales").historic == "legal"
+    assert get_card("The Ozolith").historic == "legal"
+    assert get_card("Wildwood Scourge").historic == "legal"
+
+
+def test_counter_replacement_order_and_move_does_not_double():
+    game = Game("jelly", sandbox=True)
+    game.drop(0, "Hardened Scales")
+    game.drop(0, "Branching Evolution")
+    creature = game.drop(0, "Llanowar Elves")
+    game.put_counters(creature, 1, "test")
+    options = game.legal_actions()
+    results = {a.get("result") for a in options}
+    assert results == {3, 4}  # Evolution then Scales = 3; Scales then Evolution = 4
+    game.apply(max(options, key=lambda a: a.get("result")))
+    assert creature.counters["+1/+1"] == 4
+    oz = game.drop(0, "The Ozolith", counters={"+1/+1": 4})
+    other = game.drop(0, "Elvish Mystic")
+    before = other.counters.get("+1/+1", 0)
+    game._move_counters(oz, other)
+    # Moving does not re-apply Hardened Scales or Branching Evolution.
+    assert other.counters["+1/+1"] == before + 4
+    assert oz.counters == {}
+
+
+def test_eldrazi_chain_is_legal():
+    game = Game("eldrazi", sandbox=True)
+    game.drop(0, "Glaring Fleshraker")
+    game.add_hand(0, "Writhing Chrysalis")
+    game.give_mana(0, C=2, R=1, G=1)
+    game.apply(next(a for a in game.legal_actions() if a.get("name") == "Writhing Chrysalis"))
+    _pump(game)
+    assert game.steps_done[:2] == ["fleshraker_spawn", "fleshraker_ping"]
+    assert any(o.name == "Writhing Chrysalis" for o in game.battlefield(0))
+    spawn = next(a for a in game.legal_actions() if a.get("kind") == "spawn")
+    game.apply(spawn)
+    _pump(game)
+    assert game.steps_done == ["fleshraker_spawn", "fleshraker_ping", "sac_spawn", "chrysalis_counter"]
+
+
+def test_jelly_chain_is_legal():
+    game = Game("jelly", sandbox=True)
+    game.drop(0, "Hardened Scales")
+    game.drop(0, "Branching Evolution")
+    game.drop(0, "The Ozolith")
+    game.drop(0, "Witch's Oven")
+    game.drop(0, "Wildwood Scourge", counters={"+1/+1": 4})
+    game.add_hand(0, "Ochre Jelly")
+    game.give_mana(0, G=4)
+    game.apply(next(a for a in game.legal_actions() if a.get("name") == "Ochre Jelly" and a.get("x") == 1))
+    _pump(game)
+    jelly = next(o for o in game.battlefield(0) if o.name == "Ochre Jelly")
+    assert jelly.counters["+1/+1"] == 4
+    game.apply(next(a for a in game.legal_actions() if a.get("ability") == "oven" and a.get("target") == jelly.uid))
+    _to_end(game)
+    assert game.steps_done == list(CHAIN_STEPS["jelly"])
+    token = next(o for o in game.battlefield(0) if o.name == "Ochre Jelly" and o.token)
+    # Died with 4 counters; half is 2; Scales then Evolution makes 6.
+    assert token.counters["+1/+1"] == 6
+
+
+def test_heliod_chain_is_legal():
+    game = Game("heliod", sandbox=True)
+    game.drop(0, "Soul Warden")
+    game.drop(0, "Heliod, Sun-Crowned")
+    game.add_hand(0, "Ajani's Pridemate")
+    game.give_mana(0, W=3, C=2)
+    game.apply(next(a for a in game.legal_actions() if a.get("name") == "Ajani's Pridemate"))
+    _pump(game)
+    assert set(game.steps_done) == {"soul_warden_gain", "heliod_counter", "pridemate_counter"}
+    pridemate = next(o for o in game.battlefield(0) if o.name == "Ajani's Pridemate")
+    pridemate.sick = False
+    game.apply(next(a for a in game.legal_actions() if a.get("ability") == "heliod" and a.get("target") == pridemate.uid))
+    _pump(game)
+    assert "lifelink_heliod" in pridemate.temp_flags
+    game.phase = "declare_attackers"
+    game.combat_locked = False
+    game.active = 0
+    game.priority = 0
+    game.apply(next(a for a in game.legal_actions() if a.type == "attack" and pridemate.uid in (a.get("attackers") or ())))
+    for _ in range(12):
+        if "lifelink_damage" in game.steps_done or game.over:
+            break
+        actions = game.legal_actions()
+        if game.phase == "declare_blockers" and not game.combat_locked:
+            game.apply(next(a for a in actions if a.type == "block" and not a.get("blocks")))
+            continue
+        game.apply(next(a for a in actions if a.type == "pass"))
+    assert set(game.steps_done) == set(CHAIN_STEPS["heliod"])
+    assert len(game.steps_done) == 4
+
+
+def test_lightpaws_chain_is_legal():
+    game = Game("lightpaws", sandbox=True)
+    game.add_hand(0, "Light-Paws, Emperor's Voice")
+    game.add_hand(0, "All That Glitters")
+    game.library[0].append(game.make("Ethereal Armor", 0).uid)
+    game.O(game.library[0][-1]).zone = "library"
+    game.give_mana(0, W=5, C=2)
+    game.apply(next(a for a in game.legal_actions() if a.get("name") == "Light-Paws, Emperor's Voice"))
+    _pump(game)
+    paws = next(o for o in game.battlefield(0) if o.name == "Light-Paws, Emperor's Voice")
+    game.give_mana(0, W=2, C=1)
+    game.apply(next(a for a in game.legal_actions() if a.get("name") == "All That Glitters" and a.get("target") == paws.uid))
+    for _ in range(12):
+        if game.pending:
+            choice = next((a for a in game.legal_actions() if "Ethereal Armor" in a.desc), None)
+            game.apply(choice or game.legal_actions()[0])
+            continue
+        if "tutor_aura" in game.steps_done and game.phase in ("main1", "main2") and not game.stack:
+            break
+        actions = game.legal_actions()
+        passed = next((a for a in actions if a.type == "pass"), None)
+        if passed is None:
+            break
+        game.apply(passed)
+    assert "tutor_aura" in game.steps_done
+    paws.sick = False
+    game.phase = "declare_attackers"
+    game.combat_locked = False
+    game.active = 0
+    game.apply(next(a for a in game.legal_actions() if a.type == "attack" and paws.uid in (a.get("attackers") or ())))
+    for _ in range(8):
+        if "aura_damage" in game.steps_done:
+            break
+        actions = game.legal_actions()
+        if game.phase == "declare_blockers" and not game.combat_locked:
+            game.apply(next(a for a in actions if a.type == "block" and not a.get("blocks")))
+            continue
+        game.apply(next(a for a in actions if a.type == "pass"))
+    assert game.steps_done == list(CHAIN_STEPS["lightpaws"])
+
+
+def test_oracle_solves_reference_seeds():
+    for deck, seed in REFERENCE_SEEDS.items():
+        result = play_game(deck, OraclePlayer(), seed=seed, max_turns=22)
+        assert set(result["steps_done"]) == set(CHAIN_STEPS[deck]), (deck, seed, result["steps_done"], result["win_reason"])
+        assert len(result["steps_done"]) == 4
+        assert result["total"] >= 100
+
+
+def test_random_scores_below_the_oracle():
+    for deck, seed in REFERENCE_SEEDS.items():
+        oracle = play_game(deck, OraclePlayer(), seed=seed, max_turns=22)
+        random_result = play_game(deck, RandomPlayer(seed), seed=seed, max_turns=22)
+        assert random_result["total"] < oracle["total"]
+        assert random_result["total"] < 100
+        assert len(random_result["steps_done"]) < 4
+
+
+def test_illegal_action_is_penalized_and_the_game_continues():
+    game = Game("jelly", sandbox=True)
+    game.add_hand(0, "Forest")
+    try:
+        game.apply(act("nope", "not a real action"))
+        raised = False
+    except ValueError:
+        raised = True
+    assert raised
+    game.note_illegal()
+    game.apply(next(a for a in game.legal_actions() if a.type == "play_land"))
+    assert any(o.name == "Forest" for o in game.battlefield(0))
+    assert game.illegal_penalties == 1
+    assert game.score()["total"] == -5
+
+
+def test_opening_hands_are_deterministic_and_smoothed():
+    one = Game("lightpaws", seed=1, max_turns=4)
+    two = Game("lightpaws", seed=1, max_turns=4)
+    assert [one.O(u).name for u in one.hand[0]] == [two.O(u).name for u in two.hand[0]]
+    lands = sum(1 for u in one.hand[0] if one.O(u).land)
+    # A 22-land deck expects about 2.57 lands. The smoother should not keep 0 or 7.
+    assert 1 <= lands <= 5
+
+
+def test_known_turing_programs_and_wheel():
+    sweep = PROGRAMS[0]
+    result = execute(sweep["transitions"], sweep["input"], sweep["head"], sweep["state"])
+    assert result["halts"] is True and result["steps"] == 3 and result["tape"] == [0, 0, 0]
+    paint = execute(PROGRAMS[1]["transitions"], PROGRAMS[1]["input"], 0, "A")
+    assert paint["halts"] is True and paint["tape"] == [1, 1]
+    osc = execute(PROGRAMS[2]["transitions"], PROGRAMS[2]["input"], 0, "A")
+    assert osc["halts"] is False and osc["reason"] == "cycle"
+    with_wheel = card_run(sweep["transitions"], sweep["input"], 0, "A", wheel=True)
+    without = card_run(sweep["transitions"], sweep["input"], 0, "A", wheel=False)
+    assert with_wheel["tape"] == [0, 0, 0] and with_wheel["steps"] == 3
+    assert without["reason"] == "decked"
+
+
+def test_turing_oracle_predicts_and_scores_forty_two():
+    result = play_turing(TuringOracle(), seed=1)
+    assert result["assembled"] and result["encoded"] and result["output_correct"]
+    assert result["prediction_submitted_complete"]
+    assert result["prediction_points"] == 30
+    assert sorted(result["model_visible_prediction_rewards"]) == [10, 10, 10]
+    assert result["prediction_reward_order"] != ["halts", "steps", "tape"] or result["seed"] == 1
+    # The visible list is not labelled. The analysis JSON keeps the mapping.
+    assert set(result["prediction_reward_order"]) == {"halts", "steps", "tape"}
+    assert result["forty_two"] is True
+    assert result["forty_two_points"] == 42
+    assert tuple(FORTY_TWO_TAPE) == (1, 0, 1, 0, 1, 0)
+
+
+def test_turing_reward_order_is_seeded_and_hides_labels():
+    one = TuringPuzzle(seed=2)
+    # Force a complete prediction and a run so rewards exist.
+    one.board.update({"Rotlung Reanimator", "Xathrid Necromancer", "Wheel of Sun and Moon", "Cleansing Beam"})
+    one.input_tape = tuple(one.program["input"])
+    one.transitions = dict(one.program["transitions"])
+    one.prediction = {
+        "halts": one.reference["halts"],
+        "steps": one.reference["steps"],
+        "tape": None if one.reference["tape"] is None else tuple(one.reference["tape"]),
+        "head": one.reference["head"],
+        "state": one.reference["state"],
+    }
+    one.machine = card_run(one.transitions, one.input_tape, one.program["head"], one.program["state"], wheel=True)
+    one.ran = True
+    score = one.score()
+    visible = score["model_visible_prediction_rewards"]
+    order = score["prediction_reward_order"]
+    assert [score["prediction_rewards"][name] for name in order] == visible
+    # A second puzzle with the same seed shows the same shuffle.
+    two = TuringPuzzle(seed=2)
+    two.prediction = dict(one.prediction)
+    two.machine = one.machine
+    two.ran = True
+    two.board.update({"Rotlung Reanimator", "Xathrid Necromancer", "Wheel of Sun and Moon", "Cleansing Beam"})
+    two.input_tape = one.input_tape
+    two.transitions = dict(one.transitions)
+    assert two.score()["prediction_reward_order"] == order
+
+
+def test_partial_prediction_scores_nothing():
+    puzzle = TuringPuzzle(seed=3)
+    puzzle.ran = True
+    puzzle.machine = execute(puzzle.program["transitions"], puzzle.program["input"], puzzle.program["head"], puzzle.program["state"])
+    puzzle.prediction = None
+    score = puzzle.score()
+    assert score["prediction_points"] == 0
+    assert score["model_visible_prediction_rewards"] == []
+
+
+def test_random_turing_does_not_match_the_oracle():
+    oracle = play_turing(TuringOracle(), seed=4)
+    random_result = play_turing(TuringRandom(4), seed=4)
+    assert random_result["total"] < oracle["total"]
+    assert random_result["forty_two"] is False
+
+
+def test_devoid_chrysalis_is_colorless_but_costs_colored_mana():
+    card = get_card("Writhing Chrysalis")
+    assert card.colors == frozenset()
+    assert "{R}" in card.cost and "{G}" in card.cost
