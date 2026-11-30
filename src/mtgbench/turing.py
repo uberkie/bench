@@ -471,6 +471,10 @@ def play_turing(agent, seed: int = 1, limit: int = 80) -> dict[str, Any]:
     result = puzzle.score()
     result["seed"] = seed
     result["steps_taken"] = steps
+    illegal = getattr(agent, "illegal", 0) or 0
+    result["illegal_penalties"] = illegal
+    result["illegal_points"] = -5 * illegal
+    result["total"] += result["illegal_points"]
     return result
 
 

@@ -46,13 +46,22 @@ python -m mtgbench run --player random --seed 1
 python -m mtgbench turing --player oracle --seed 1
 ```
 
-`--player` is `oracle`, `random`, or `openai`. The OpenAI-compatible adapter reads:
+`--player` is `oracle`, `random`, or `openai`. `oracle` and `random` need no API key. `openai` is an OpenAI-compatible chat adapter. It posts to `{OPENAI_BASE_URL}/chat/completions` and reads the assistant message. A reply that is not a legal `action_id` is tried three times (the original call plus two retries). Transport errors count as failed attempts. After that the game passes when Pass is legal, otherwise it takes the first legal action, and the score loses 5 points once for that decision.
 
-- `OPENAI_BASE_URL` (default `https://api.openai.com/v1`)
-- `OPENAI_API_KEY`
-- `OPENAI_MODEL` (default `gpt-4o-mini`)
+### Run against a real model
 
-At each decision the model receives JSON: format, life, phase, its hand and the battlefield with Oracle text, graveyards, the stack, and the legal actions as `{id, type, description}`. It answers `{"action_id": N}`. The oracle and the random player use that same action list. The oracle knows each deck's line. Random picks uniformly. Neither needs an API key.
+```bash
+export OPENAI_BASE_URL="https://api.openai.com/v1"
+export OPENAI_API_KEY="sk-..."
+export OPENAI_MODEL="gpt-4o-mini"
+
+python -m mtgbench play --deck lightpaws --player openai --seed 1 --max-turns 22 --out results/lightpaws-openai.json
+python -m mtgbench turing --player openai --seed 1 --out results/turing-openai.json
+```
+
+`OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`. Point it at any server that implements `POST /chat/completions` (OpenAI, a proxy, or a local server). `OPENAI_MODEL` defaults to `gpt-4o-mini`. `--model` overrides `OPENAI_MODEL` for that process. The same three variables drive both the Historic game and the Turing puzzle, including the halt prediction and the optional 42 tape.
+
+At each decision the model receives JSON: format, life, phase, its hand and the battlefield with Oracle text, graveyards, the stack, and the legal actions as `{id, type, description}`. It answers `{"action_id": N}`. The oracle knows each deck's line. Random picks uniformly.
 
 `run --reference-seeds` uses a seed per deck on which the oracle completes the chain and wins. A single shared seed does not do that for every deck, because the bot's clock is real and some pieces are not tutorable in green. Those seeds are `jelly=7`, `heliod=10`, `lightpaws=1`, `eldrazi=1`.
 

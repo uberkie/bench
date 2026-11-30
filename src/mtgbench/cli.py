@@ -14,6 +14,14 @@ from mtgbench.turing import TuringOracle, TuringRandom, play_turing
 REFERENCE_SEEDS = {"jelly": 7, "heliod": 10, "lightpaws": 1, "eldrazi": 1}
 
 
+def _turing_agent(name: str, seed: int, model: str | None):
+    if name == "oracle":
+        return TuringOracle()
+    if name == "random":
+        return TuringRandom(seed)
+    return make_player("openai", seed, model)
+
+
 def _print_game(result: dict) -> None:
     print(
         f"{result['deck']}: score {result['total']}  "
@@ -43,8 +51,9 @@ def main(argv: list[str] | None = None) -> None:
     run.add_argument("--max-turns", type=int, default=22)
 
     turing = sub.add_parser("turing", help="Run the non-Historic Turing-machine puzzle")
-    turing.add_argument("--player", default="oracle", choices=("oracle", "random"))
+    turing.add_argument("--player", default="oracle", choices=("oracle", "random", "openai"))
     turing.add_argument("--seed", type=int, default=1)
+    turing.add_argument("--model", default=None)
     turing.add_argument("--out", default=None)
 
     args = parser.parse_args(argv)
@@ -55,7 +64,7 @@ def main(argv: list[str] | None = None) -> None:
             write_result(args.out, result)
         return
     if args.command == "turing":
-        agent = TuringOracle() if args.player == "oracle" else TuringRandom(args.seed)
+        agent = _turing_agent(args.player, args.seed, args.model)
         result = play_turing(agent, args.seed)
         print(
             f"turing {result['program_id']}: score {result['total']}  "
@@ -72,7 +81,7 @@ def main(argv: list[str] | None = None) -> None:
         result["reference_seed"] = REFERENCE_SEEDS[deck]
         games.append(result)
         _print_game(result)
-    agent = TuringOracle() if args.player == "oracle" else TuringRandom(args.seed)
+    agent = _turing_agent(args.player, args.seed, args.model)
     turing_result = play_turing(agent, args.seed)
     print(
         f"turing {turing_result['program_id']}: score {turing_result['total']}  "

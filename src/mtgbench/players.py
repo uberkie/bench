@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import urllib.error
 import urllib.request
 from typing import Any
 
@@ -665,31 +666,53 @@ def _is_land_name(g, name) -> bool:
 class OpenAIPlayer:
     """OpenAI-compatible chat adapter.
 
-    Environment:
+    Environment (constructor arguments win when passed):
     - OPENAI_BASE_URL (default https://api.openai.com/v1)
     - OPENAI_API_KEY
     - OPENAI_MODEL (default gpt-4o-mini)
+
+    A reply that is not a legal action id is retried `retries` times (three
+    attempts when retries is 2). One penalty is recorded only after that
+    budget is spent. The game then takes Pass when it is legal, otherwise
+    the first legal action. Transport failures are treated the same way.
     """
 
-    def __init__(self, model: str | None = None, retries: int = 2):
+    def __init__(
+        self,
+        model: str | None = None,
+        retries: int = 2,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ):
         self.model = model or os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-        self.base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-        self.key = os.environ.get("OPENAI_API_KEY", "")
+        self.base = (base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
+        self.key = os.environ.get("OPENAI_API_KEY", "") if api_key is None else api_key
         self.retries = retries
         self.game = None
+        self.puzzle = None
         self.illegal = 0
 
+    def choose_turing(self, obs: dict, actions: list[Action]) -> Action:
+        return self.choose(obs, actions)
+
     def choose(self, obs: dict, actions: list[Action]) -> Action:
+        if not actions:
+            raise RuntimeError("no legal actions")
         listing = [{"id": i, "type": a.type, "description": a.desc} for i, a in enumerate(actions)]
-        prompt = {
-            "instructions": (
+        kind = str(obs.get("format") or "")
+        if kind.startswith("Turing"):
+            instructions = (
+                "You are solving a Magic puzzle that builds a tiny Turing machine, then optionally "
+                "reprograms it so the tape halts as binary 101010 (decimal 42). "
+                "Reply with JSON {\"action_id\": <int>} choosing one legal action."
+            )
+        else:
+            instructions = (
                 "You are playing one game of Magic: The Gathering, Historic Best-of-One. "
                 "Reply with JSON {\"action_id\": <int>} choosing one legal action. "
                 "Read the Oracle text and the legal actions. Do not invent actions."
-            ),
-            "position": obs,
-            "legal_actions": listing,
-        }
+            )
+        prompt = {"instructions": instructions, "position": obs, "legal_actions": listing}
         last_error = ""
         for _ in range(self.retries + 1):
             content = self._complete(prompt, last_error)
@@ -697,42 +720,58 @@ class OpenAIPlayer:
             if action is not None:
                 return action
             last_error = f"Could not parse a legal action id from: {content!r}"
-            self.illegal += 1
-        fallback = _pass(actions) or actions[0]
-        return fallback
+        self.illegal += 1
+        return _pass(actions) or actions[0]
 
     def _complete(self, prompt: dict, error: str) -> str:
         if not self.key:
-            raise RuntimeError("OPENAI_API_KEY is not set")
+            return "__transport_error__ OPENAI_API_KEY is not set"
         messages = [
             {"role": "system", "content": "You answer with a single JSON object and nothing else."},
             {"role": "user", "content": json.dumps(prompt)},
         ]
         if error:
-            messages.append({"role": "user", "content": error + " Reply with {\"action_id\": N}."})
+            messages.append({"role": "user", "content": error + ' Reply with {"action_id": N}.'})
         body = json.dumps({"model": self.model, "messages": messages, "temperature": 0}).encode()
         req = urllib.request.Request(
             f"{self.base}/chat/completions",
             data=body,
             headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=120) as response:
-            payload = json.loads(response.read().decode())
-        return payload["choices"][0]["message"]["content"]
+        try:
+            with urllib.request.urlopen(req, timeout=120) as response:
+                payload = json.loads(response.read().decode())
+            message = payload["choices"][0]["message"]
+            content = message.get("content")
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
+            return f"__transport_error__ {exc}"
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict):
+                    parts.append(str(part.get("text") or ""))
+            return "".join(parts)
+        return "" if content is None else str(content)
 
     def _parse(self, content: str, actions: list[Action]) -> Action | None:
-        match = re.search(r"\{[^{}]*\}", content or "")
+        if not content or content.startswith("__transport_error__"):
+            return None
+        match = re.search(r"\{[^{}]*\}", content)
         if match:
             try:
                 data = json.loads(match.group(0))
-                idx = int(data.get("action_id"))
-                if 0 <= idx < len(actions):
-                    return actions[idx]
+                if "action_id" in data and data.get("action_id") is not None:
+                    idx = int(data.get("action_id"))
+                    if 0 <= idx < len(actions):
+                        return actions[idx]
+                    return None
             except (ValueError, TypeError, json.JSONDecodeError):
                 pass
-        digits = re.search(r"\b(\d+)\b", content or "")
-        if digits:
-            idx = int(digits.group(1))
+        stripped = content.strip()
+        if re.fullmatch(r"\d+", stripped):
+            idx = int(stripped)
             if 0 <= idx < len(actions):
                 return actions[idx]
         return None
