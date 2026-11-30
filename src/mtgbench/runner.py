@@ -3,31 +3,53 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
-from mtgbench.engine import Game
+from mtgbench.engine import ILLEGAL_POINTS, Game
 from mtgbench.players import ScriptedBot
+from mtgbench.progress import progress
 
 
-def play_game(deck: str, player, seed: int = 1, max_turns: int = 18) -> dict[str, Any]:
+def _shown_score(game: Game, player) -> int:
+    extra = getattr(player, "illegal", 0) or 0
+    return game.score()["total"] - ILLEGAL_POINTS * extra
+
+
+def _same(choice, action) -> bool:
+    return choice.type == action.type and choice.fields == action.fields
+
+
+def play_game(deck: str, player, seed: int = 1, max_turns: int = 18, announce: bool = False) -> dict[str, Any]:
     game = Game(deck, seed=seed, max_turns=max_turns)
     bot = ScriptedBot()
     player.game = game
     bot.game = game
     decisions = []
     steps = 0
+    announced_turn = None
     while not game.over and steps < game.decision_cap:
+        if announce and game.turn != announced_turn:
+            announced_turn = game.turn
+            progress(f"turn {game.turn} life {game.life[0]}-{game.life[1]} score {_shown_score(game, player)}")
         actions = game.legal_actions()
         if not actions:
             break
         actor = game.actor
         agent = player if actor == 0 else bot
         obs = game.observation(actor)
+        started = time.perf_counter()
         choice = agent.choose(obs, actions)
-        if not any(choice.type == a.type and choice.fields == a.fields for a in actions):
+        elapsed = time.perf_counter() - started
+        legal = any(_same(choice, action) for action in actions)
+        if not legal:
             game.note_illegal()
             choice = next((a for a in actions if a.type == "pass"), actions[0])
+            if announce and actor == 0 and not getattr(agent, "logs_progress", False):
+                progress(f"call {elapsed:.1f}s penalty: illegal action; taking {choice.type}: {choice.desc}")
+        elif announce and actor == 0 and not getattr(agent, "logs_progress", False):
+            progress(f"call {elapsed:.1f}s {choice.type}: {choice.desc}")
         if actor == 0:
             decisions.append(
                 {

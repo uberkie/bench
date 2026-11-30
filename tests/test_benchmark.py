@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 from mtgbench.actions import act
 from mtgbench.cards import get_card
 from mtgbench.cli import REFERENCE_SEEDS
@@ -446,3 +451,37 @@ def test_devoid_chrysalis_is_colorless_but_costs_colored_mana():
     card = get_card("Writhing Chrysalis")
     assert card.colors == frozenset()
     assert "{R}" in card.cost and "{G}" in card.cost
+
+
+def test_cli_prints_unbuffered_progress(capsys):
+    from mtgbench.cli import main
+
+    main(["play", "--deck", "lightpaws", "--player", "random", "--seed", "1", "--max-turns", "2"])
+    err = capsys.readouterr().err
+    assert "mtgbench play deck=lightpaws seed=1 player=random model=random base=-" in err
+    assert "turn 0 life " in err
+    assert "score " in err
+    assert "call " in err
+    main(["turing", "--player", "oracle", "--seed", "1"])
+    err = capsys.readouterr().err
+    assert "mtgbench turing deck=- seed=1 player=oracle model=oracle base=-" in err
+    assert "turing step 1 phase=" in err
+    assert "s " in err
+
+
+def test_root_shim_runs_without_pythonpath():
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-m", "mtgbench", "turing", "--player", "oracle", "--seed", "1"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "forty_two=True" in proc.stdout
+    assert "mtgbench turing deck=- seed=1 player=oracle model=oracle base=-" in proc.stderr
+    assert "turing step 1 " in proc.stderr

@@ -28,9 +28,11 @@ input, both score zero.
 from __future__ import annotations
 
 import random
+import time
 from typing import Any
 
 from mtgbench.actions import Action, act
+from mtgbench.progress import progress
 
 # write, move, next state. Move is -1 / 0 / +1.
 Transition = tuple[int, int, str]
@@ -526,7 +528,7 @@ class TuringPuzzle:
         return visible
 
 
-def play_turing(agent, seed: int = 1, limit: int = 80) -> dict[str, Any]:
+def play_turing(agent, seed: int = 1, limit: int = 80, announce: bool = False) -> dict[str, Any]:
     puzzle = TuringPuzzle(seed)
     agent.puzzle = puzzle
     steps = 0
@@ -534,10 +536,15 @@ def play_turing(agent, seed: int = 1, limit: int = 80) -> dict[str, Any]:
         actions = puzzle.legal_actions()
         if not actions:
             break
+        started = time.perf_counter()
         choice = agent.choose_turing(puzzle.observation(), actions) if hasattr(agent, "choose_turing") else agent.choose(puzzle.observation(), actions)
+        elapsed = time.perf_counter() - started
         if not any(choice.type == a.type and choice.fields == a.fields for a in actions):
-            # A custom forty-two submission is only legal if it was offered.
+            if announce:
+                progress(f"turing step {steps + 1} phase={puzzle.phase} {elapsed:.1f}s penalty: illegal action")
             break
+        if announce:
+            progress(f"turing step {steps + 1} phase={puzzle.phase} {elapsed:.1f}s {choice.type}: {choice.desc}")
         puzzle.apply(choice)
         steps += 1
     if not puzzle.done and puzzle.phase == "forty":

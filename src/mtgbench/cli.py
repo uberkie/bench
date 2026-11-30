@@ -7,6 +7,7 @@ import json
 
 from mtgbench.decks import POOL
 from mtgbench.players import make_player
+from mtgbench.progress import progress
 from mtgbench.runner import play_game, write_result
 from mtgbench.turing import TuringOracle, TuringRandom, play_turing
 
@@ -14,12 +15,28 @@ from mtgbench.turing import TuringOracle, TuringRandom, play_turing
 REFERENCE_SEEDS = {"jelly": 7, "heliod": 10, "lightpaws": 1, "eldrazi": 1}
 
 
-def _turing_agent(name: str, seed: int, model: str | None):
+def _turing_agent(name: str, seed: int, model: str | None, verbose: bool = False):
     if name == "oracle":
         return TuringOracle()
     if name == "random":
         return TuringRandom(seed)
-    return make_player("openai", seed, model)
+    return make_player("openai", seed, model, verbose=verbose)
+
+
+def _endpoint(player, player_name: str) -> tuple[str, str]:
+    model = getattr(player, "model", None) or player_name
+    base = getattr(player, "base", None) or "-"
+    return str(model), str(base)
+
+
+def _banner(command: str, deck: str, seed: int, player_name: str, player) -> None:
+    model, base = _endpoint(player, player_name)
+    progress(f"mtgbench {command} deck={deck} seed={seed} player={player_name} model={model} base={base}")
+
+
+def _prepare_openai(player) -> None:
+    if hasattr(player, "preflight"):
+        player.preflight()
 
 
 def _print_game(result: dict) -> None:
@@ -41,6 +58,7 @@ def main(argv: list[str] | None = None) -> None:
     play.add_argument("--model", default=None)
     play.add_argument("--out", default=None)
     play.add_argument("--max-turns", type=int, default=22)
+    play.add_argument("--verbose", action="store_true", help="Print raw model replies on stderr")
 
     run = sub.add_parser("run", help="Run every deck and the Turing puzzle")
     run.add_argument("--player", default="oracle", choices=("oracle", "random", "openai"))
@@ -49,23 +67,31 @@ def main(argv: list[str] | None = None) -> None:
     run.add_argument("--model", default=None)
     run.add_argument("--out", default=None)
     run.add_argument("--max-turns", type=int, default=22)
+    run.add_argument("--verbose", action="store_true", help="Print raw model replies on stderr")
 
     turing = sub.add_parser("turing", help="Run the non-Historic Turing-machine puzzle")
     turing.add_argument("--player", default="oracle", choices=("oracle", "random", "openai"))
     turing.add_argument("--seed", type=int, default=1)
     turing.add_argument("--model", default=None)
     turing.add_argument("--out", default=None)
+    turing.add_argument("--verbose", action="store_true", help="Print raw model replies on stderr")
 
     args = parser.parse_args(argv)
+    verbose = bool(getattr(args, "verbose", False))
     if args.command == "play":
-        result = play_game(args.deck, make_player(args.player, args.seed, args.model), args.seed, args.max_turns)
+        player = make_player(args.player, args.seed, args.model, verbose=verbose)
+        _banner("play", args.deck, args.seed, args.player, player)
+        _prepare_openai(player)
+        result = play_game(args.deck, player, args.seed, args.max_turns, announce=True)
         _print_game(result)
         if args.out:
             write_result(args.out, result)
         return
     if args.command == "turing":
-        agent = _turing_agent(args.player, args.seed, args.model)
-        result = play_turing(agent, args.seed)
+        agent = _turing_agent(args.player, args.seed, args.model, verbose=verbose)
+        _banner("turing", "-", args.seed, args.player, agent)
+        _prepare_openai(agent)
+        result = play_turing(agent, args.seed, announce=True)
         print(
             f"turing {result['program_id']}: score {result['total']}  "
             f"assemble={result['assembled']} encode={result['encoded']} output={result['output_correct']}  "
@@ -75,14 +101,23 @@ def main(argv: list[str] | None = None) -> None:
             write_result(args.out, result)
         return
     games = []
+    prepared = False
     for deck in POOL:
         seed = REFERENCE_SEEDS[deck] if args.reference_seeds else args.seed
-        result = play_game(deck, make_player(args.player, seed, args.model), seed, args.max_turns)
+        player = make_player(args.player, seed, args.model, verbose=verbose)
+        _banner("run", deck, seed, args.player, player)
+        if not prepared:
+            _prepare_openai(player)
+            prepared = True
+        result = play_game(deck, player, seed, args.max_turns, announce=True)
         result["reference_seed"] = REFERENCE_SEEDS[deck]
         games.append(result)
         _print_game(result)
-    agent = _turing_agent(args.player, args.seed, args.model)
-    turing_result = play_turing(agent, args.seed)
+    agent = _turing_agent(args.player, args.seed, args.model, verbose=verbose)
+    _banner("turing", "-", args.seed, args.player, agent)
+    if args.player == "openai" and not prepared:
+        _prepare_openai(agent)
+    turing_result = play_turing(agent, args.seed, announce=True)
     print(
         f"turing {turing_result['program_id']}: score {turing_result['total']}  "
         f"forty_two={turing_result['forty_two']}  "

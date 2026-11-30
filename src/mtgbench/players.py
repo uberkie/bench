@@ -6,11 +6,13 @@ import json
 import os
 import random
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any
 
 from mtgbench.actions import Action
+from mtgbench.progress import progress
 
 
 def _pass(actions: list[Action]) -> Action | None:
@@ -670,6 +672,7 @@ class OpenAIPlayer:
     - OPENAI_BASE_URL (default https://api.openai.com/v1)
     - OPENAI_API_KEY
     - OPENAI_MODEL (default gpt-4o-mini)
+    - OPENAI_TIMEOUT (seconds, default 300)
 
     A reply that is not a legal action id is retried `retries` times (three
     attempts when retries is 2). One penalty is recorded only after that
@@ -677,20 +680,65 @@ class OpenAIPlayer:
     the first legal action. Transport failures are treated the same way.
     """
 
+    logs_progress = True
+
     def __init__(
         self,
         model: str | None = None,
         retries: int = 2,
         base_url: str | None = None,
         api_key: str | None = None,
+        timeout: float | None = None,
+        verbose: bool = False,
+        announce: bool = False,
     ):
         self.model = model or os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
         self.base = (base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
         self.key = os.environ.get("OPENAI_API_KEY", "") if api_key is None else api_key
+        self.timeout = _timeout_seconds(timeout)
+        self.verbose = verbose
+        self.announce = announce
         self.retries = retries
         self.game = None
         self.puzzle = None
         self.illegal = 0
+
+    def preflight(self) -> None:
+        """One tiny completion so a dead server or a missing model fails immediately."""
+        if not self.key:
+            progress("openai preflight failed: OPENAI_API_KEY is not set")
+            raise SystemExit(2)
+        progress("loading model, first call may take a minute")
+        body = json.dumps(
+            {
+                "model": self.model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 1,
+                "temperature": 0,
+            }
+        ).encode()
+        req = urllib.request.Request(
+            f"{self.base}/chat/completions",
+            data=body,
+            headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")
+            progress(f"openai preflight failed: HTTP {exc.code} {detail}")
+            raise SystemExit(2) from exc
+        except urllib.error.URLError as exc:
+            if _is_timeout(exc):
+                progress(f"openai preflight failed: timed out after {_fmt_seconds(self.timeout)}s")
+            else:
+                progress(f"openai preflight failed: {exc}")
+            raise SystemExit(2) from exc
+        except TimeoutError as exc:
+            progress(f"openai preflight failed: timed out after {_fmt_seconds(self.timeout)}s")
+            raise SystemExit(2) from exc
+        progress(f"openai preflight ok model={self.model} base={self.base}")
 
     def choose_turing(self, obs: dict, actions: list[Action]) -> Action:
         return self.choose(obs, actions)
@@ -714,14 +762,27 @@ class OpenAIPlayer:
             )
         prompt = {"instructions": instructions, "position": obs, "legal_actions": listing}
         last_error = ""
-        for _ in range(self.retries + 1):
+        for attempt in range(self.retries + 1):
+            started = time.perf_counter()
             content = self._complete(prompt, last_error)
+            elapsed = time.perf_counter() - started
+            if self.verbose and self.announce:
+                progress(f"model raw {elapsed:.1f}s {content!r}")
             action = self._parse(content, actions)
             if action is not None:
+                self._note(f"model {elapsed:.1f}s {action.type}: {action.desc}")
                 return action
-            last_error = f"Could not parse a legal action id from: {content!r}"
+            last_error = _failure_reason(content)
+            if attempt < self.retries:
+                self._note(f"model {elapsed:.1f}s retry: {last_error}")
         self.illegal += 1
-        return _pass(actions) or actions[0]
+        fallback = _pass(actions) or actions[0]
+        self._note(f"model penalty: {last_error}; taking {fallback.type}: {fallback.desc}")
+        return fallback
+
+    def _note(self, message: str) -> None:
+        if self.announce:
+            progress(message)
 
     def _complete(self, prompt: dict, error: str) -> str:
         if not self.key:
@@ -739,11 +800,20 @@ class OpenAIPlayer:
             headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=120) as response:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
                 payload = json.loads(response.read().decode())
             message = payload["choices"][0]["message"]
             content = message.get("content")
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")
+            return f"__transport_error__ HTTP {exc.code} {detail}"
+        except urllib.error.URLError as exc:
+            if _is_timeout(exc):
+                return f"__transport_error__ timed out after {_fmt_seconds(self.timeout)}s"
+            return f"__transport_error__ {exc}"
+        except TimeoutError:
+            return f"__transport_error__ timed out after {_fmt_seconds(self.timeout)}s"
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
             return f"__transport_error__ {exc}"
         if isinstance(content, list):
             parts = []
@@ -777,11 +847,44 @@ class OpenAIPlayer:
         return None
 
 
-def make_player(name: str, seed: int, model: str | None = None):
+def _timeout_seconds(explicit: float | None) -> float:
+    if explicit is not None:
+        return explicit
+    raw = os.environ.get("OPENAI_TIMEOUT", "300")
+    try:
+        value = float(raw)
+    except ValueError:
+        return 300.0
+    if value <= 0:
+        return 300.0
+    return value
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    reason = getattr(exc, "reason", None)
+    if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError):
+        return True
+    text = f"{exc} {reason}".lower()
+    return "timed out" in text or "timeout" in text
+
+
+def _fmt_seconds(value: float) -> str:
+    if value == int(value):
+        return str(int(value))
+    return f"{value:g}"
+
+
+def _failure_reason(content: str) -> str:
+    if content.startswith("__transport_error__"):
+        return content.removeprefix("__transport_error__").strip() or "transport error"
+    return f"could not parse a legal action id from: {content!r}"
+
+
+def make_player(name: str, seed: int, model: str | None = None, verbose: bool = False):
     if name == "oracle":
         return OraclePlayer()
     if name == "random":
         return RandomPlayer(seed + 7919)
     if name == "openai":
-        return OpenAIPlayer(model=model)
+        return OpenAIPlayer(model=model, verbose=verbose, announce=True)
     raise SystemExit(f"unknown player {name}")

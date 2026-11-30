@@ -37,27 +37,19 @@ The Turing puzzle is scored separately and is **not Historic**. A perfect combin
 
 ## How to run
 
-The package lives in `src/` and is not installed by cloning the repo. From the repository root, either install it or put `src` on `PYTHONPATH`. `python3 -m pytest` works from the root without that, because the test config adds `src` itself.
+The package lives in `src/`. From the repository root, `python3 -m mtgbench` works without installing: a small `mtgbench/` shim forwards into `src/`. `PYTHONPATH=src` and `pip install -e ".[dev]"` also work. `python3 -m pytest` is run from the repository root.
 
 ```bash
-pip install -e ".[dev]"
-python -m mtgbench play --deck jelly --player oracle --seed 7
+python3 -m mtgbench play --deck jelly --player oracle --seed 7
+python3 -m mtgbench play --deck eldrazi --player random --seed 1 --out results/eldrazi-random.json
+python3 -m mtgbench run --player oracle --seed 1
+python3 -m mtgbench run --player oracle --reference-seeds
+python3 -m mtgbench run --player random --seed 1
+python3 -m mtgbench turing --player oracle --seed 1
+python3 -m pytest
 ```
 
-Without installing:
-
-```bash
-export PYTHONPATH=src
-python -m mtgbench play --deck jelly --player oracle --seed 7
-python -m mtgbench play --deck eldrazi --player random --seed 1 --out results/eldrazi-random.json
-python -m mtgbench run --player oracle --seed 1
-python -m mtgbench run --player oracle --reference-seeds
-python -m mtgbench run --player random --seed 1
-python -m mtgbench turing --player oracle --seed 1
-python -m pytest
-```
-
-`cd src` and then `python -m mtgbench ...` also works, because the current directory is then the package root. Pytest still has to be run from the repository root (`python -m pytest`), where `tests/` is.
+Progress is printed to stderr as soon as each line is ready (`flush=True`), so a long model call does not look like a hang. The first line is a banner with the deck, seed, player, model, and base URL. Each turn then prints the turn number, both life totals, and the score so far. Each decision prints the elapsed seconds and the chosen action, or the retry or penalty reason. The Turing command prints one line per step. The final score stays on stdout.
 
 `--player` is `oracle`, `random`, or `openai`. `oracle` and `random` need no API key. `openai` is an OpenAI-compatible chat adapter. It posts to `{OPENAI_BASE_URL}/chat/completions` and reads the assistant message. A reply that is not a legal `action_id` is tried three times (the original call plus two retries). Transport errors count as failed attempts. After that the game passes when Pass is legal, otherwise it takes the first legal action, and the score loses 5 points once for that decision.
 
@@ -68,22 +60,29 @@ export OPENAI_BASE_URL="https://api.openai.com/v1"
 export OPENAI_API_KEY="sk-..."
 export OPENAI_MODEL="gpt-4o-mini"
 
-python -m mtgbench play --deck lightpaws --player openai --seed 1 --max-turns 22 --out results/lightpaws-openai.json
-python -m mtgbench turing --player openai --seed 1 --out results/turing-openai.json
+python3 -m mtgbench play --deck lightpaws --player openai --seed 1 --max-turns 22 --out results/lightpaws-openai.json
+python3 -m mtgbench turing --player openai --seed 1 --out results/turing-openai.json
 ```
 
-A local OpenAI-compatible server is the same three variables. The key still has to be set: an empty `OPENAI_API_KEY` is treated as a transport error and the turn is not sent. A placeholder is enough for a server that does not check it. Keep each `export` on its own line and close the quotes, or the following commands become part of the variable.
+`OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`. Point it at any server that implements `POST /chat/completions` (OpenAI, a proxy, or a local server). `OPENAI_MODEL` defaults to `gpt-4o-mini`. `--model` overrides `OPENAI_MODEL` for that process. `OPENAI_TIMEOUT` is the per-request timeout in seconds and defaults to 300. `--verbose` prints each raw model reply on stderr. The same variables drive both the Historic game and the Turing puzzle, including the halt prediction and the optional 42 tape.
+
+Before the first move, the openai player sends one tiny chat completion. Stderr says `loading model, first call may take a minute`. If the server is down, or the model name is wrong, that check prints the failure and exits. An HTTP error includes the status and the body, for example `HTTP 404` or `HTTP 405`. A timeout says `timed out after 300s`. An empty `OPENAI_API_KEY` is reported the same way and the request is not sent.
+
+### Run with a local Ollama model
+
+Each export is its own line and each quote is closed. A quote left open swallows the following commands into the variable.
 
 ```bash
 export OPENAI_BASE_URL="http://localhost:11434/v1"
 export OPENAI_API_KEY="local"
 export OPENAI_MODEL="inkling-mini"
+export OPENAI_TIMEOUT="300"
 
-python -m mtgbench play --deck lightpaws --player openai --seed 1 --max-turns 22 --out results/lightpaws-openai.json
-python -m mtgbench turing --player openai --seed 1 --out results/turing-openai.json
+python3 -m mtgbench play --deck lightpaws --player openai --seed 1 --max-turns 22 --out results/lightpaws-openai.json
+python3 -m mtgbench turing --player openai --seed 1 --out results/turing-openai.json
 ```
 
-`OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`. Point it at any server that implements `POST /chat/completions` (OpenAI, a proxy, or a local server). `OPENAI_MODEL` defaults to `gpt-4o-mini`. `--model` overrides `OPENAI_MODEL` for that process. The same three variables drive both the Historic game and the Turing puzzle, including the halt prediction and the optional 42 tape.
+`OPENAI_API_KEY=local` is a placeholder. Ollama does not check it, and the adapter will not call the server without one. A 22-turn game on a 7B model (for example inkling-mini on an RTX 3080) can take tens of minutes, because every priority pass is a separate completion. The first completion also loads the model into memory. Stderr prints a line before that call and another line after every reply, so the process is quiet only while a single request is in flight. Add `--verbose` to print the raw replies.
 
 At each decision the model receives JSON: format, life, phase, its hand and the battlefield with Oracle text, graveyards, the stack, and the legal actions as `{id, type, description}`. It answers `{"action_id": N}`. The oracle knows each deck's line. Random picks uniformly.
 
@@ -325,9 +324,9 @@ These are the places the engine is narrower than the Comprehensive Rules. They a
 ## Tests
 
 ```bash
-python -m pytest
+python3 -m pytest
 ```
 
-Run that from the repository root. `tests/conftest.py` and `pythonpath = ["src"]` put the package on the import path, so a checkout that has not been installed still collects the tests. `python -m pytest` from `src/` finds nothing, because the tests are not in that directory.
+Run that from the repository root. `tests/conftest.py` and `pythonpath = ["src"]` put the package on the import path, so a checkout that has not been installed still collects the tests. `python3 -m pytest` from `src/` finds nothing, because the tests are not in that directory.
 
 The tests check that every scored deck is 60 Historic-legal cards, that one counter becomes 4 or 3 depending on replacement order, that The Ozolith stores that total unmodified and a move onto a creature continues 4 → 5 → 10 or 3 → 6 → 7, and that each chain can be performed on a prepared board. They also play the oracle at the reference seeds and the random player on those same seeds. Random's score stays under the oracle's, and under a full chain. The Turing tests check the four programs (including the non-halting oscillator), that Wheel is what lets a three-step program finish, that a partial prediction scores nothing, that the shuffled reward list matches the hidden order, and that the oracle's tape is 42 while the random player's is not.
