@@ -1,0 +1,36 @@
+# How to run: edit this file, then `python3 run.py` from the repository root.
+# There are no command-line flags and no environment variables.
+# `python3 run.py other.toml` loads a different file. That path is the only argument.
+
+# openai, oracle, or random.
+player = "openai"
+
+# Chat server. The default is Ollama on this machine.
+base_url = "http://localhost:11434/v1"
+
+# Bearer token. Ollama does not check it. "local" is enough.
+api_key = "local"
+
+# Model name served at base_url.
+model = "inkling-mini"
+
+# Seconds before one request is reported as timed out.
+timeout = 300
+
+# One seed for every deck and for the Turing puzzle.
+seed = 1
+
+# The game stops at this turn if nobody has won.
+max_turns = 22
+
+# eldrazi, jelly, heliod, lightpaws. One JSON file is written per name.
+decks = ["lightpaws"]
+
+# Play the Turing puzzle after the decks.
+run_turing = true
+
+# Directory for lightpaws.json, turing.json, and the rest.
+out_dir = "results"
+
+# Print each raw model reply on stderr.
+verbose = false
