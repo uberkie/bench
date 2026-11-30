@@ -10,13 +10,18 @@ from mtgbench.engine import Game
 from mtgbench.players import OraclePlayer, RandomPlayer
 from mtgbench.runner import play_game
 from mtgbench.turing import (
+    BLANK_TAPE,
+    ECHO_TRANSITIONS,
+    FORTY_TWO_SOLUTION,
     FORTY_TWO_TAPE,
     PROGRAMS,
+    PROBE_TAPE,
     TuringOracle,
     TuringPuzzle,
     TuringRandom,
     card_run,
     execute,
+    grade_forty_two,
     play_turing,
 )
 
@@ -323,6 +328,57 @@ def test_known_turing_programs_and_wheel():
     without = card_run(sweep["transitions"], sweep["input"], 0, "A", wheel=False)
     assert with_wheel["tape"] == [0, 0, 0] and with_wheel["steps"] == 3
     assert without["reason"] == "decked"
+
+
+def test_forty_two_accepts_a_constructed_writer_and_rejects_echo_and_preseeded_input():
+    built = grade_forty_two(BLANK_TAPE, FORTY_TWO_SOLUTION)
+    assert built["ok"]
+    assert tuple(built["blank_run"]["tape"]) == FORTY_TWO_TAPE
+    assert built["blank_run"]["halts"] is True
+    assert tuple(built["probe_run"]["tape"]) == FORTY_TWO_TAPE
+    assert tuple(built["probe_run"]["tape"]) != PROBE_TAPE
+
+    echo = grade_forty_two(BLANK_TAPE, ECHO_TRANSITIONS)
+    assert echo["ok"] is False
+    assert echo["echo"] is True
+    assert tuple(echo["blank_run"]["tape"]) == BLANK_TAPE
+
+    seeded = grade_forty_two(FORTY_TWO_TAPE, FORTY_TWO_SOLUTION)
+    assert seeded["ok"] is False
+    assert seeded["preseeded"] is True
+    assert "input already contains 42" in seeded["reasons"]
+
+    puzzle = TuringPuzzle(seed=1)
+    puzzle.phase = "forty"
+    for key, value in FORTY_TWO_SOLUTION.items():
+        puzzle.apply(
+            next(
+                a
+                for a in puzzle.legal_actions()
+                if a.type == "forty_transition"
+                and a.get("state") == key[0]
+                and a.get("symbol") == key[1]
+                and (a.get("write"), a.get("move"), a.get("next")) == value
+            )
+        )
+    puzzle.apply(next(a for a in puzzle.legal_actions() if a.type == "run_forty_two"))
+    assert puzzle.forty["ok"] is True
+
+    copied = TuringPuzzle(seed=1)
+    copied.phase = "forty"
+    copied.forty_transitions = dict(ECHO_TRANSITIONS)
+    copied.apply(next(a for a in copied.legal_actions() if a.type == "run_forty_two"))
+    assert copied.forty["ok"] is False
+    assert copied.forty["echo"] is True
+
+    planted = TuringPuzzle(seed=1)
+    planted.phase = "forty"
+    planted.apply(next(a for a in planted.legal_actions() if a.type == "forty_input"))
+    planted.forty_transitions = dict(FORTY_TWO_SOLUTION)
+    planted.apply(next(a for a in planted.legal_actions() if a.type == "run_forty_two"))
+    assert planted.forty_tape == FORTY_TWO_TAPE
+    assert planted.forty["ok"] is False
+    assert planted.forty["preseeded"] is True
 
 
 def test_turing_oracle_predicts_and_scores_forty_two():

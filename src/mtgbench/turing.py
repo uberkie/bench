@@ -19,8 +19,10 @@ simplification versus the paper.
 
 The dealt program is chosen from a fixed pool by the run seed. After a
 complete halt prediction, per-field rewards are shown in a seeded shuffle.
-An optional follow-up asks the player to reprogram the machine so it halts
-with 42 on the tape, written in binary as 1,0,1,0,1,0.
+An optional follow-up asks the player to build a transition table that
+starts on a blank tape and halts with 42, written in binary as 1,0,1,0,1,0.
+A tape that already shows the answer, and a machine that only copies its
+input, both score zero.
 """
 
 from __future__ import annotations
@@ -83,11 +85,63 @@ PROGRAMS: list[dict[str, Any]] = [
 ]
 
 FORTY_TWO_TAPE = (1, 0, 1, 0, 1, 0)  # 101010 binary = 42
-FORTY_TWO_TRANSITIONS = {("A", 0): (0, 1, "A"), ("A", 1): (1, 1, "A")}
+BLANK_TAPE = (0, 0, 0, 0, 0, 0)
+PROBE_TAPE = (1, 1, 1, 1, 1, 1)
+# State A writes 1 and remembers odd parity. State B writes 0 and remembers even parity.
+FORTY_TWO_SOLUTION = {
+    ("A", 0): (1, 1, "B"),
+    ("A", 1): (1, 1, "B"),
+    ("B", 0): (0, 1, "A"),
+    ("B", 1): (0, 1, "A"),
+}
+ECHO_TRANSITIONS = {
+    ("A", 0): (0, 1, "A"),
+    ("A", 1): (1, 1, "A"),
+}
+FORTY_TWO_KEYS = (("A", 0), ("A", 1), ("B", 0), ("B", 1))
 
 COMPONENTS = ("Rotlung Reanimator", "Xathrid Necromancer", "Wheel of Sun and Moon")
 BEAM = "Cleansing Beam"
 CLOCK = ("Plains", "Island")  # two-card library; Wheel is what keeps a 3-step program alive
+
+
+def grade_forty_two(tape, transitions: dict) -> dict[str, Any]:
+    """Score a 42 attempt.
+
+    The attempt must start from 000000. The same transition table is run on
+    that blank tape and on 111111. Credit requires a halt on the blank tape
+    whose tape is exactly 101010, and the probe run must not halt with the
+    probe unchanged (that is a pure echo). An input that is already 101010
+    scores zero even if the transitions would have worked from a blank tape.
+    """
+    submitted = tuple(tape)
+    blank_run = execute(transitions, BLANK_TAPE, 0, "A")
+    probe_run = execute(transitions, PROBE_TAPE, 0, "A")
+    preseeded = submitted == FORTY_TWO_TAPE
+    blank_start = submitted == BLANK_TAPE
+    blank_ok = (
+        blank_run["halts"]
+        and blank_run["tape"] is not None
+        and tuple(blank_run["tape"]) == FORTY_TWO_TAPE
+    )
+    echo = probe_run["halts"] and probe_run["tape"] is not None and tuple(probe_run["tape"]) == PROBE_TAPE
+    reasons = []
+    if preseeded:
+        reasons.append("input already contains 42")
+    if not blank_start:
+        reasons.append("input is not the blank tape")
+    if not blank_ok:
+        reasons.append("blank tape did not halt as 101010")
+    if echo:
+        reasons.append("echo")
+    return {
+        "ok": blank_start and blank_ok and not echo,
+        "reasons": reasons,
+        "preseeded": preseeded,
+        "echo": echo,
+        "blank_run": blank_run,
+        "probe_run": probe_run,
+    }
 
 
 def select_program(seed: int) -> dict[str, Any]:
@@ -189,6 +243,8 @@ class TuringPuzzle:
         self.ran = False
         self.machine = None
         self.forty = None
+        self.forty_tape = BLANK_TAPE
+        self.forty_transitions: dict = {}
         self.skipped_forty = False
         self.done = False
         self.log: list[str] = []
@@ -286,21 +342,33 @@ class TuringPuzzle:
         return actions
 
     def _forty_actions(self) -> list[Action]:
-        if getattr(self, "_forty_cache", None) is not None:
-            return self._forty_cache
-        machines = [
-            ("scan 101010", FORTY_TWO_TAPE, FORTY_TWO_TRANSITIONS),
-            ("scan 101001 (41)", (1, 0, 1, 0, 0, 1), FORTY_TWO_TRANSITIONS),
-            ("scan 101011 (43)", (1, 0, 1, 0, 1, 1), FORTY_TWO_TRANSITIONS),
-            ("oscillate on 101010", FORTY_TWO_TAPE, {("A", 1): (0, 0, "B"), ("B", 0): (1, 0, "A"), ("A", 0): (1, 0, "B"), ("B", 1): (0, 0, "A")}),
-            ("blank tape", (0, 0, 0, 0, 0, 0), FORTY_TWO_TRANSITIONS),
-        ]
-        self.rng.shuffle(machines)
+        # Skip stays first so a client that always takes action 0 does not stumble onto 42.
         actions = [act("skip_forty_two", "Skip the optional 42 challenge")]
-        for label, tape, table in machines:
-            flat = tuple((f"{s}:{sym}", w, m, n) for (s, sym), (w, m, n) in sorted(table.items()))
-            actions.append(act("forty_two", f"Reprogram and run: {label}", tape=tape, table=flat))
-        self._forty_cache = actions
+        actions.append(
+            act(
+                "forty_input",
+                "Set the 42 input tape to 101010. This tape already contains the answer and scores zero.",
+                tape=FORTY_TWO_TAPE,
+            )
+        )
+        needed = next((key for key in FORTY_TWO_KEYS if key not in self.forty_transitions), None)
+        if needed:
+            state, symbol = needed
+            for write in (0, 1):
+                for move, move_name in ((-1, "left"), (0, "stay"), (1, "right")):
+                    for nxt in ("A", "B", "HALT"):
+                        actions.append(
+                            act(
+                                "forty_transition",
+                                f"42 program, state {state} reading {symbol}: write {write}, move {move_name}, go to {nxt}",
+                                state=state,
+                                symbol=symbol,
+                                write=write,
+                                move=move,
+                                next=nxt,
+                            )
+                        )
+        actions.append(act("run_forty_two", "Run the 42 program from the blank tape 000000"))
         return actions
 
     def apply(self, action: Action) -> None:
@@ -339,15 +407,19 @@ class TuringPuzzle:
             self.phase = "done"
             self.log.append("skipped 42")
             return
-        if action.type == "forty_two":
-            table = {}
-            for state_symbol, write, move, nxt in action.get("table"):
-                state, symbol = state_symbol.split(":")
-                table[(state, int(symbol))] = (write, move, nxt)
-            result = card_run(table, action.get("tape"), 0, "A", wheel=True)
-            ok = bool(result["halts"] and result["tape"] is not None and tuple(result["tape"]) == FORTY_TWO_TAPE)
-            self.forty = {"ok": ok, "result": result, "tape": list(action.get("tape"))}
-            self.log.append(f"42 {'yes' if ok else 'no'}")
+        if action.type == "forty_input":
+            self.forty_tape = tuple(action.get("tape"))
+            self.log.append(f"42 input {list(self.forty_tape)}")
+            return
+        if action.type == "forty_transition":
+            key = (action.get("state"), action.get("symbol"))
+            self.forty_transitions[key] = (action.get("write"), action.get("move"), action.get("next"))
+            self.log.append(action.desc)
+            return
+        if action.type == "run_forty_two":
+            graded = grade_forty_two(self.forty_tape, self.forty_transitions)
+            self.forty = graded
+            self.log.append("42 " + ("yes" if graded["ok"] else "no: " + ", ".join(graded["reasons"])))
             self.done = True
             self.phase = "done"
             return
@@ -443,7 +515,9 @@ class TuringPuzzle:
                 "Encode the dealt program, then submit one prediction that includes halts, step count, "
                 "and the final tape/head/state together. Rewards for those three fields are revealed "
                 "only after all of them are submitted, in a shuffled order. "
-                "Afterwards you may reprogram the machine so it halts with binary 101010 (decimal 42) on the tape."
+                "Afterwards you may build a new transition table. It always starts on 000000. "
+                "It scores 42 only if that blank tape halts as 101010 and the same rules do not merely copy a different tape. "
+                "An input that already shows 101010 scores zero."
             ),
         }
         if self.ran and score is not None:
@@ -531,9 +605,27 @@ class TuringOracle:
                 ):
                     return action
         if puzzle.phase == "forty":
-            for action in actions:
-                if action.type == "forty_two" and tuple(action.get("tape")) == FORTY_TWO_TAPE and "scan 101010" in action.desc:
-                    return action
+            for key, (write, move, nxt) in FORTY_TWO_SOLUTION.items():
+                if puzzle.forty_transitions.get(key) == (write, move, nxt):
+                    continue
+                hit = next(
+                    (
+                        a
+                        for a in actions
+                        if a.type == "forty_transition"
+                        and a.get("state") == key[0]
+                        and a.get("symbol") == key[1]
+                        and a.get("write") == write
+                        and a.get("move") == move
+                        and a.get("next") == nxt
+                    ),
+                    None,
+                )
+                if hit:
+                    return hit
+            run = next((a for a in actions if a.type == "run_forty_two"), None)
+            if run and puzzle.forty_tape == BLANK_TAPE:
+                return run
         run = next((a for a in actions if a.type == "run"), None)
         if run:
             return run

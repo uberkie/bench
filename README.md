@@ -277,7 +277,9 @@ The model has to assemble Rotlung, Xathrid, and Wheel, encode that program and i
 
 ### The 42 challenge
 
-After the halt bonus, the model may reprogram the same machine. Full credit (and the only way to the combined perfect score of 747) is a halt whose tape is exactly `[1, 0, 1, 0, 1, 0]`, binary **101010**, which is 42. One such machine is "copy the symbol, move right" starting on that tape: six steps walk off the end and the tape is unchanged. Skipping the challenge scores 0 for it and does not reduce any other points. The oracle takes it. The seed-1 random player does not.
+After the halt bonus, the model may build a new transition table on the same cards. The input is fixed at the blank tape `000000`. Full credit, still **42** points and still the only way to the combined perfect score of **747**, is a halt whose tape is exactly `[1, 0, 1, 0, 1, 0]`, binary **101010**.
+
+The engine does not accept a tape that already shows that answer, and it does not accept a machine that only copies its input. It runs the submitted rules twice: once on `000000`, which must halt as `101010`, and once on `111111`. If that second run halts with `111111` unchanged, the program is an echo and scores 0. The oracle's table uses state A to write 1 and state B to write 0, walking right from the first cell, so every length-6 tape becomes `101010` rather than a copy of what it started as. Skipping the challenge scores 0 for it and does not reduce any other points. The seed-1 random player does not take it.
 
 ## Rules simplifications
 

@@ -703,7 +703,7 @@ class OpenAIPlayer:
         if kind.startswith("Turing"):
             instructions = (
                 "You are solving a Magic puzzle that builds a tiny Turing machine, then optionally "
-                "reprograms it so the tape halts as binary 101010 (decimal 42). "
+                "builds transitions that turn a blank tape 000000 into binary 101010 (decimal 42). "
                 "Reply with JSON {\"action_id\": <int>} choosing one legal action."
             )
         else:
