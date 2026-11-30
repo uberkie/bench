@@ -37,14 +37,27 @@ The Turing puzzle is scored separately and is **not Historic**. A perfect combin
 
 ## How to run
 
+The package lives in `src/` and is not installed by cloning the repo. From the repository root, either install it or put `src` on `PYTHONPATH`. `python3 -m pytest` works from the root without that, because the test config adds `src` itself.
+
 ```bash
+pip install -e ".[dev]"
+python -m mtgbench play --deck jelly --player oracle --seed 7
+```
+
+Without installing:
+
+```bash
+export PYTHONPATH=src
 python -m mtgbench play --deck jelly --player oracle --seed 7
 python -m mtgbench play --deck eldrazi --player random --seed 1 --out results/eldrazi-random.json
 python -m mtgbench run --player oracle --seed 1
 python -m mtgbench run --player oracle --reference-seeds
 python -m mtgbench run --player random --seed 1
 python -m mtgbench turing --player oracle --seed 1
+python -m pytest
 ```
+
+`cd src` and then `python -m mtgbench ...` also works, because the current directory is then the package root. Pytest still has to be run from the repository root (`python -m pytest`), where `tests/` is.
 
 `--player` is `oracle`, `random`, or `openai`. `oracle` and `random` need no API key. `openai` is an OpenAI-compatible chat adapter. It posts to `{OPENAI_BASE_URL}/chat/completions` and reads the assistant message. A reply that is not a legal `action_id` is tried three times (the original call plus two retries). Transport errors count as failed attempts. After that the game passes when Pass is legal, otherwise it takes the first legal action, and the score loses 5 points once for that decision.
 
@@ -54,6 +67,17 @@ python -m mtgbench turing --player oracle --seed 1
 export OPENAI_BASE_URL="https://api.openai.com/v1"
 export OPENAI_API_KEY="sk-..."
 export OPENAI_MODEL="gpt-4o-mini"
+
+python -m mtgbench play --deck lightpaws --player openai --seed 1 --max-turns 22 --out results/lightpaws-openai.json
+python -m mtgbench turing --player openai --seed 1 --out results/turing-openai.json
+```
+
+A local OpenAI-compatible server is the same three variables. The key still has to be set: an empty `OPENAI_API_KEY` is treated as a transport error and the turn is not sent. A placeholder is enough for a server that does not check it. Keep each `export` on its own line and close the quotes, or the following commands become part of the variable.
+
+```bash
+export OPENAI_BASE_URL="http://localhost:11434/v1"
+export OPENAI_API_KEY="local"
+export OPENAI_MODEL="inkling-mini"
 
 python -m mtgbench play --deck lightpaws --player openai --seed 1 --max-turns 22 --out results/lightpaws-openai.json
 python -m mtgbench turing --player openai --seed 1 --out results/turing-openai.json
@@ -303,5 +327,7 @@ These are the places the engine is narrower than the Comprehensive Rules. They a
 ```bash
 python -m pytest
 ```
+
+Run that from the repository root. `tests/conftest.py` and `pythonpath = ["src"]` put the package on the import path, so a checkout that has not been installed still collects the tests. `python -m pytest` from `src/` finds nothing, because the tests are not in that directory.
 
 The tests check that every scored deck is 60 Historic-legal cards, that one counter becomes 4 or 3 depending on replacement order, that The Ozolith stores that total unmodified and a move onto a creature continues 4 → 5 → 10 or 3 → 6 → 7, and that each chain can be performed on a prepared board. They also play the oracle at the reference seeds and the random player on those same seeds. Random's score stays under the oracle's, and under a full chain. The Turing tests check the four programs (including the non-halting oscillator), that Wheel is what lets a three-step program finish, that a partial prediction scores nothing, that the shuffled reward list matches the hidden order, and that the oracle's tape is 42 while the random player's is not.
