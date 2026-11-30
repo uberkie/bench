@@ -87,24 +87,78 @@ def test_decks_are_historic_bo1_lists():
     assert get_card("Wildwood Scourge").historic == "legal"
 
 
-def test_counter_replacement_order_and_move_does_not_double():
+def _choose_counter_result(game: Game, result: int) -> None:
+    game.apply(next(a for a in game.legal_actions() if a.get("result") == result))
+
+
+def test_ozolith_move_reapplies_scales_and_evolution():
+    """CR 122.5 and 616.1: a move puts counters, and the creature's controller orders replacements.
+
+    Scales then Evolution: 1 → 2 → 4 on the creature, 4 unmodified on The Ozolith, then 4 → 5 → 10 on the recipient.
+    Evolution then Scales: 1 → 2 → 3, Ozolith 3, then 3 → 6 → 7.
+    """
+    def run(first_result: int, first_trace: list[int], stored: int, move_result: int, move_trace: list[int]) -> None:
+        game = Game("jelly", sandbox=True)
+        game.drop(0, "Hardened Scales")
+        game.drop(0, "Branching Evolution")
+        donor = game.drop(0, "Llanowar Elves")
+        game.put_counters(donor, 1, "initial")
+        offered = {a.get("result") for a in game.legal_actions()}
+        assert offered == {3, 4}
+        _choose_counter_result(game, first_result)
+        assert game.last_counter_trace == first_trace
+        assert donor.counters["+1/+1"] == first_trace[-1]
+        oz = game.drop(0, "The Ozolith")
+        game.sacrifice(donor, 0)
+        game.stabilize()
+        _pump(game)
+        assert oz.counters.get("+1/+1", 0) == stored
+        assert game.last_counter_trace == first_trace
+        recipient = game.drop(0, "Elvish Mystic")
+        game._move_counters(oz, recipient)
+        _choose_counter_result(game, move_result)
+        assert game.last_counter_trace == move_trace
+        assert recipient.counters["+1/+1"] == move_trace[-1]
+        assert oz.counters == {}
+
+    run(4, [1, 2, 4], 4, 10, [4, 5, 10])
+    run(3, [1, 2, 3], 3, 7, [3, 6, 7])
+
+
+def test_split_and_scourge_puts_use_replacements_and_a_move_feeds_scourge():
     game = Game("jelly", sandbox=True)
     game.drop(0, "Hardened Scales")
     game.drop(0, "Branching Evolution")
-    creature = game.drop(0, "Llanowar Elves")
-    game.put_counters(creature, 1, "test")
-    options = game.legal_actions()
-    results = {a.get("result") for a in options}
-    assert results == {3, 4}  # Evolution then Scales = 3; Scales then Evolution = 4
-    game.apply(max(options, key=lambda a: a.get("result")))
-    assert creature.counters["+1/+1"] == 4
+    scourge = game.drop(0, "Wildwood Scourge", counters={"+1/+1": 1})
+    # Scourge's ability puts one counter. That put is replaced; the Hydra does not see itself.
+    game.put_counters(scourge, 1, "scourge")
+    _choose_counter_result(game, 4)
+    assert game.last_counter_trace == [1, 2, 4]
+    assert scourge.counters["+1/+1"] == 5
+    # Split's "enters with half" is a put. Half of 4 is 2, then Scales then Evolution makes 6.
+    game._jelly_token(0, 2)
+    _choose_counter_result(game, 6)
+    token = next(o for o in game.battlefield(0) if o.name == "Ochre Jelly" and o.token)
+    assert game.last_counter_trace == [2, 3, 6]
+    assert token.counters["+1/+1"] == 6
+    # That put was on a non-Hydra, so Scourge triggers once and its own put is replaced to 4.
+    for _ in range(6):
+        if game.pending:
+            _choose_counter_result(game, 4)
+            continue
+        if not game.stack and not game.waiting:
+            break
+        passed = next((a for a in game.legal_actions() if a.type == "pass"), None)
+        if passed is None:
+            break
+        game.apply(passed)
+    assert scourge.counters["+1/+1"] == 9
     oz = game.drop(0, "The Ozolith", counters={"+1/+1": 4})
-    other = game.drop(0, "Elvish Mystic")
-    before = other.counters.get("+1/+1", 0)
-    game._move_counters(oz, other)
-    # Moving does not re-apply Hardened Scales or Branching Evolution.
-    assert other.counters["+1/+1"] == before + 4
-    assert oz.counters == {}
+    game._move_counters(oz, token)
+    _choose_counter_result(game, 10)
+    assert game.last_counter_trace == [4, 5, 10]
+    assert token.counters["+1/+1"] == 16
+    assert any(item.name == "scourge" for item in game.stack + game.waiting)
 
 
 def test_eldrazi_chain_is_legal():

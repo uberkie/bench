@@ -142,7 +142,13 @@ Ochre Jelly (`{X}{G}`, 0/0, trample):
 > This creature enters with X +1/+1 counters on it.
 > Split — When this creature dies, if it had two or more +1/+1 counters on it, create a token that's a copy of it at the beginning of the next end step. The token enters with half that many +1/+1 counters on it, rounded down.
 
-Hardened Scales and Branching Evolution are replacement effects. The controller chooses the order. One counter becomes **4** if Scales is applied first (1+1=2, then doubled) and **3** if Evolution is applied first (doubled to 2, then +1). The Ozolith's second ability *moves* counters. Moving does not re-apply those replacements, and it does not count as "counters are put" for Wildwood Scourge. The first ability puts the same counters onto The Ozolith; Scales does not see them because The Ozolith is not a creature.
+Hardened Scales and Branching Evolution are replacement effects. Under CR 616.1 the controller of the creature receiving the counters chooses the order, and each effect applies once. One counter becomes **4** if Scales is applied first (1, then 2, then 4) and **3** if Evolution is applied first (1, then 2, then 3).
+
+The Ozolith's first ability does not move counters off the dead creature (CR 122.8). It puts the same number and kinds onto The Ozolith. The Ozolith is an artifact, not a creature, so Scales and Evolution do not modify that put: a creature that died with 4 counters leaves 4 on The Ozolith.
+
+The second ability does move. CR 122.5, effective 6 November 2026, says "move" removes those counters from the first object and puts them on the second. Scales and Evolution therefore apply to the creature that receives them, and Wildwood Scourge sees that put when the recipient is another non-Hydra. The same order as above turns the stored 4 into **10** (4, then 5, then 10). The other order turns a stored 3 into **7** (3, then 6, then 7).
+
+Ochre Jelly's Split and Wildwood Scourge's triggered ability also put counters, so the same replacements apply. A Jelly that dies with 4 counters creates a token that enters with half, 2, and Scales-then-Evolution makes that 6. Scourge's ability puts one counter, which those enchantments turn into 4, and it does not trigger off itself because it is a Hydra.
 
 Witch's Oven's current Oracle text creates two Food tokens if the sacrificed creature's toughness was 4 or greater. A Jelly that entered as X=1 with both enchantments has toughness 4, so the Oven makes two Food.
 
@@ -296,4 +302,4 @@ These are the places the engine is narrower than the Comprehensive Rules. They a
 python -m pytest
 ```
 
-The tests check that every scored deck is 60 Historic-legal cards, that Scales-then-Evolution on one counter is 4 and the reverse is 3, that moving counters off The Ozolith does not double them, and that each chain can be performed on a prepared board. They also play the oracle at the reference seeds and the random player on those same seeds. Random's score stays under the oracle's, and under a full chain. The Turing tests check the four programs (including the non-halting oscillator), that Wheel is what lets a three-step program finish, that a partial prediction scores nothing, that the shuffled reward list matches the hidden order, and that the oracle's tape is 42 while the random player's is not.
+The tests check that every scored deck is 60 Historic-legal cards, that one counter becomes 4 or 3 depending on replacement order, that The Ozolith stores that total unmodified and a move onto a creature continues 4 → 5 → 10 or 3 → 6 → 7, and that each chain can be performed on a prepared board. They also play the oracle at the reference seeds and the random player on those same seeds. Random's score stays under the oracle's, and under a full chain. The Turing tests check the four programs (including the non-halting oscillator), that Wheel is what lets a three-step program finish, that a partial prediction scores nothing, that the shuffled reward list matches the hidden order, and that the oracle's tape is 42 while the random player's is not.

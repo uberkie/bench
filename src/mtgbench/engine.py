@@ -144,6 +144,7 @@ class Game:
         self.transcript: list[dict] = []
         self.chain_at = 0
         self.steps_done: list[str] = []
+        self.last_counter_trace: list[int] | None = None
         self.illegal_penalties = 0
         self.mulligans = [0, 0]
         self.bottom_left = [0, 0]
@@ -1286,7 +1287,10 @@ class Game:
             options = self._order_options(reps, n)
 
             def resume(action: Action):
-                final = action.get("result")
+                raw = action.get("data") or ()
+                data = dict(raw) if isinstance(raw, tuple) else (raw or {})
+                order = data.get("order") or ()
+                final = self._apply_rep_list(n, order) if order else action.get("result")
                 self._apply_counter_total(obj, final, reps, reason)
                 if on_done:
                     on_done(final)
@@ -1311,13 +1315,24 @@ class Game:
         kinds = {k for k, _ in reps}
         return "scales" in kinds and "evo" in kinds
 
-    def _apply_rep_list(self, n: int, order: list[str]) -> int:
+    def _preview_reps(self, n: int, order: list[str] | tuple[str, ...]) -> tuple[int, list[int]]:
+        """CR 616.1: each replacement applies once, in the order the affected object's controller chooses.
+
+        The trace starts with the unmodified amount. Hardened Scales adds one. Branching Evolution doubles.
+        """
+        trace = [n]
         for kind in order:
             if kind == "scales":
                 n += 1
             elif kind == "evo":
                 n *= 2
-        return n
+            trace.append(n)
+        return n, trace
+
+    def _apply_rep_list(self, n: int, order: list[str] | tuple[str, ...]) -> int:
+        final, trace = self._preview_reps(n, order)
+        self.last_counter_trace = trace
+        return final
 
     def _order_options(self, reps, n: int) -> list[Action]:
         kinds = [k for k, _ in reps]
@@ -1329,7 +1344,7 @@ class Game:
             }
         options = []
         for order in unique:
-            result = self._apply_rep_list(n, list(order))
+            result, _trace = self._preview_reps(n, order)
             label = " then ".join("Hardened Scales" if k == "scales" else "Branching Evolution" for k in order)
             options.append(
                 act(
@@ -2131,6 +2146,9 @@ class Game:
             if item.source and self.on_bf(item.source):
                 self.put_counters(self.O(item.source), 1, "scourge", on_done=lambda n: self._mark("scourge_grows") if n else None)
         elif ability == "ozolith_store":
+            # CR 122.8: this is not a move. It puts the same number of counters the
+            # creature had onto The Ozolith. The Ozolith is not a creature, so
+            # Hardened Scales and Branching Evolution do not apply.
             if item.source and self.on_bf(item.source):
                 oz = self.O(item.source)
                 counters = item.data.get("counters") or {}
@@ -2310,11 +2328,20 @@ class Game:
         return tok
 
     def _move_counters(self, src: Obj, dst: Obj) -> None:
+        # CR 122.5 (effective 2026-11-06): "move" removes the counters from the
+        # first object and puts them on the second. Replacement effects that
+        # modify counters being put, and triggers that watch counters being put,
+        # see that put. The extras created by a replacement are new counters.
         snapshot = dict(src.counters)
+        if not snapshot or src.uid == dst.uid or not self.on_bf(src) or not self.on_bf(dst):
+            return
         src.counters.clear()
-        for k, v in snapshot.items():
-            dst.counters[k] = dst.counters.get(k, 0) + v
+        plus = snapshot.pop("+1/+1", 0)
+        for kind, amount in snapshot.items():
+            dst.counters[kind] = dst.counters.get(kind, 0) + amount
         self.log(f"moved counters {snapshot} from {src.name} to {dst.name}")
+        if plus:
+            self.put_counters(dst, plus, "move")
 
     def _chrysalis_see_sacrifice(self, victim: Obj) -> None:
         if "Eldrazi" not in victim.subtypes and victim.name != "Eldrazi Spawn":

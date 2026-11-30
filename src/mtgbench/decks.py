@@ -157,7 +157,7 @@ CHAIN_TEXT: dict[str, tuple[str, ...]] = {
     "jelly": (
         "Put +1/+1 counters on a creature you control while both Hardened Scales and Branching Evolution replace that event.",
         "Wildwood Scourge's triggered ability resolves and puts +1/+1 counters on the Hydra because counters were put on another non-Hydra.",
-        "A creature you control with counters leaves the battlefield and The Ozolith's ability puts those counters onto The Ozolith.",
+        "A creature you control with counters leaves the battlefield and The Ozolith's ability puts that many counters onto The Ozolith, unmodified because The Ozolith is not a creature. Moving them onto a creature later is a new put, so Scales and Branching Evolution apply again.",
         "Ochre Jelly dies with two or more +1/+1 counters and its Split delayed trigger creates a token.",
     ),
     "heliod": (
