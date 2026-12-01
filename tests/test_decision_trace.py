@@ -18,8 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from mtgbench.actions import act
 from mtgbench.decks import CHAIN_STEPS
 from mtgbench.engine import Game
-from mtgbench.players import OpenAIPlayer, ScriptedBot, _reply_from_choice
-from mtgbench.runner import play_game
+from mtgbench.players import OpenAIPlayer, OraclePlayer, ScriptedBot, _position_summary, _reply_from_choice
+from mtgbench.runner import TraceLog, play_game
 
 
 def test_creature_spells_are_offered_before_floats_and_before_opponent_auras():
@@ -462,3 +462,137 @@ def test_greedy_player_wins_lightpaws_through_the_adapter(tmp_path):
     assert cast["prompt"]["legal_actions"][cast["parsed_id"]]["description"].startswith("Cast Light-Paws")
     assert "mana_pool" in cast and "hand" in cast and "battlefield" in cast
     assert any("Float " in line["chosen"]["description"] for line in lines) is False
+
+
+def test_puzzle_summary_includes_the_program_input_and_board():
+    summary = _position_summary(
+        {
+            "format": "Turing puzzle (not Historic)",
+            "phase": "encode",
+            "program": "paint writes 1 and moves right",
+            "input_to_encode": [0, 0],
+            "start_head": 0,
+            "start_state": "A",
+            "board": ["Wheel of Sun and Moon"],
+            "hand": ["Cleansing Beam"],
+        }
+    )
+    assert summary["program"] == "paint writes 1 and moves right"
+    assert summary["input_to_encode"] == [0, 0]
+    assert summary["start_state"] == "A"
+    assert summary["board"] == ["Wheel of Sun and Moon"]
+    assert summary["hand"] == ["Cleansing Beam"]
+    assert summary["phase"] == "encode"
+
+
+def test_trace_clips_reply_text_and_stops_at_the_file_cap(tmp_path):
+    path = tmp_path / "deck.trace.jsonl"
+    log = TraceLog(path, text_limit=20, file_limit=10_000)
+    try:
+        log.write(
+            {
+                "raw_content": "c" * 80,
+                "raw_reasoning": "r" * 80,
+                "attempts": [{"content": "a" * 80, "reasoning": "short"}],
+            }
+        )
+    finally:
+        log.close()
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["raw_content"].endswith("...[truncated]")
+    assert len(saved["raw_content"]) < 80
+    assert saved["attempts"][0]["content"].endswith("...[truncated]")
+    assert saved["attempts"][0]["reasoning"] == "short"
+
+    capped = tmp_path / "capped.trace.jsonl"
+    small = TraceLog(capped, file_limit=40)
+    try:
+        small.write({"n": 1})
+        small.write({"n": 2, "pad": "x" * 80})
+    finally:
+        small.close()
+    lines = [line for line in capped.read_text(encoding="utf-8").splitlines() if line]
+    assert len(lines) == 1
+    assert json.loads(lines[0])["n"] == 1
+
+
+def test_trace_open_failure_still_finishes_the_game(tmp_path):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x", encoding="utf-8")
+    result = play_game(
+        "lightpaws",
+        OraclePlayer(),
+        seed=1,
+        max_turns=1,
+        trace_path=blocker / "lightpaws.trace.jsonl",
+    )
+    assert result["deck"] == "lightpaws"
+    assert "total" in result
+
+
+def test_a_second_trace_waits_and_then_replaces_the_file(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    path = tmp_path / "shared.trace.jsonl"
+    held = TraceLog(path)
+    held.write({"owner": "first"})
+    env = dict(os.environ)
+    env["BENCH_SRC"] = str(Path(__file__).resolve().parents[1] / "src")
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys\n"
+            "sys.path.insert(0, os.environ['BENCH_SRC'])\n"
+            "from mtgbench.runner import TraceLog\n"
+            "log = TraceLog(sys.argv[1])\n"
+            "log.write({'owner': 'second'})\n"
+            "log.close()\n",
+            str(path),
+        ],
+        env=env,
+    )
+    try:
+        time.sleep(0.3)
+        assert child.poll() is None
+        assert '"first"' in path.read_text(encoding="utf-8")
+    finally:
+        held.close()
+    assert child.wait(timeout=5) == 0
+    text = path.read_text(encoding="utf-8")
+    assert '"second"' in text
+    assert '"first"' not in text
+
+
+def test_reused_player_counts_only_this_run():
+    server = _GreedyServer()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    player = OpenAIPlayer(
+        model="greedy",
+        retries=0,
+        base_url=f"http://{host}:{port}/v1",
+        api_key="test-key",
+        timeout=10,
+        think=False,
+    )
+    player.fallbacks = 4
+    player.illegal = 4
+    player.retries_used = 9
+    player.empty_replies = 3
+    player.truncated_replies = 2
+    try:
+        result = play_game("lightpaws", player, seed=1, max_turns=2)
+    finally:
+        _close(server, thread)
+    assert result["fallbacks"] == 0
+    assert result["retries"] == 0
+    assert result["empty_replies"] == 0
+    assert result["truncated_replies"] == 0
+    assert result["illegal_penalties"] == 0
+    assert player.fallbacks == 4

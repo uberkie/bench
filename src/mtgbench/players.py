@@ -664,6 +664,15 @@ def _is_land_name(g, name) -> bool:
     return False
 
 
+class _Completion(NamedTuple):
+    """One completion. Content and finish reason stay with this call."""
+
+    text: str
+    content: str
+    reasoning: str
+    finish_reason: str | None
+
+
 class ActionChoice(NamedTuple):
     action: Action | None = None
     illegal_id: int | None = None
@@ -1049,6 +1058,11 @@ def _position_summary(obs: dict) -> dict:
             return rows
 
         summary["battlefield"] = {"you": brief("you"), "opponent": brief("opponent")}
+    # The Turing puzzle has no battlefield. These fields are the position a
+    # short context has to see before the legal-action list.
+    for key in ("program", "input_to_encode", "start_head", "start_state", "board"):
+        if key in obs:
+            summary[key] = obs.get(key)
     return summary
 
 
@@ -1108,9 +1122,6 @@ class OpenAIPlayer:
         self.empty_replies = 0
         self.truncated_replies = 0
         self.last_decision: dict | None = None
-        self._last_content = ""
-        self._last_reasoning = ""
-        self._last_finish: str | None = None
 
     def preflight(self) -> None:
         """One tiny completion so a dead server or a missing model fails immediately."""
@@ -1145,13 +1156,14 @@ class OpenAIPlayer:
         attempts: list[dict] = []
         for attempt in range(self.retries + 1):
             started = time.perf_counter()
-            content = self._complete(prompt, last_error)
+            completion = self._complete(prompt, last_error)
+            content = completion.text
             elapsed = time.perf_counter() - started
             if self.verbose and self.announce:
                 progress(f"model raw {elapsed:.1f}s {content!r}")
-            raw_content = self._last_content
-            raw_reasoning = self._last_reasoning
-            finish = self._last_finish
+            raw_content = completion.content
+            raw_reasoning = completion.reasoning
+            finish = completion.finish_reason
             truncated = finish == "length" and not _complete_action_object(content)
             empty = not content.strip()
             if empty:
@@ -1295,14 +1307,9 @@ class OpenAIPlayer:
             progress("endpoint rejected reasoning_effort; leaving thinking at the model default")
         return changed
 
-    def _complete(self, prompt: dict, error: str) -> str:
-        self._last_content = ""
-        self._last_reasoning = ""
-        self._last_finish = None
-
-        def failed(text: str) -> str:
-            self._last_content = text
-            return text
+    def _complete(self, prompt: dict, error: str) -> _Completion:
+        def failed(text: str) -> _Completion:
+            return _Completion(text, text, "", None)
 
         if not self.key:
             return failed("__transport_error__ api_key is empty")
@@ -1322,10 +1329,12 @@ class OpenAIPlayer:
         if not isinstance(choice, dict):
             return failed("__transport_error__ malformed completion")
         parts = _message_parts(choice)
-        self._last_content = parts["content"]
-        self._last_reasoning = parts["reasoning"]
-        self._last_finish = parts["finish_reason"]
-        return _reply_from_choice(choice)
+        return _Completion(
+            _reply_from_choice(choice),
+            parts["content"],
+            parts["reasoning"],
+            parts["finish_reason"],
+        )
 
 
 def _is_timeout(exc: BaseException) -> bool:
