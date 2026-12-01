@@ -29,6 +29,15 @@ think = false
 # One seed for every deck and for the Turing puzzle.
 seed = 1
 
+# Levels 1 through 5 get harder. A level counts as cleared only when every enabled
+# deck and, if run_turing is true, the Turing puzzle score the maximum for that
+# level. The run then advances. Anything short of that maximum stops the run.
+# There is no switch that turns the gate off. start_level skips earlier levels
+# when you resume; it does not award their points again.
+# Each level's raw points are multiplied by 2^level in the weighted total.
+start_level = 1
+max_level = 5
+
 # The game stops at this turn if nobody has won.
 max_turns = 22
 

@@ -13,9 +13,19 @@ if str(SRC) not in sys.path:
 from dataclasses import dataclass
 
 from mtgbench.decks import POOL
+from mtgbench.levels import (
+    MAX_LEVEL,
+    MIN_LEVEL,
+    deck_is_perfect,
+    deck_perfect,
+    rules_for,
+    turing_is_perfect,
+    turing_perfect,
+    weight,
+)
 from mtgbench.players import make_player
 from mtgbench.progress import progress
-from mtgbench.runner import play_game, write_result
+from mtgbench.runner import play_match, write_result
 from mtgbench.turing import TuringOracle, TuringRandom, play_turing
 
 DEFAULTS = {
@@ -33,6 +43,9 @@ DEFAULTS = {
     "out_dir": "results",
     "verbose": False,
     "trace": True,
+    # A cleared level is a perfect score. start_level resumes; it does not skip the gate.
+    "start_level": MIN_LEVEL,
+    "max_level": MAX_LEVEL,
 }
 PLAYERS = ("openai", "oracle", "random")
 
@@ -58,6 +71,8 @@ class Config:
     out_dir: str
     verbose: bool
     trace: bool
+    start_level: int
+    max_level: int
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -160,6 +175,14 @@ def validate(raw: dict, source: Path | str) -> Config:
         raise ConfigError(f"{source}: out_dir is empty")
     verbose = _as_bool(data["verbose"], "verbose", source)
     trace = _as_bool(data["trace"], "trace", source)
+    start_level = _as_int(data["start_level"], "start_level", source)
+    max_level = _as_int(data["max_level"], "max_level", source)
+    if not MIN_LEVEL <= start_level <= MAX_LEVEL:
+        raise ConfigError(f"{source}: start_level must be from {MIN_LEVEL} to {MAX_LEVEL}")
+    if not MIN_LEVEL <= max_level <= MAX_LEVEL:
+        raise ConfigError(f"{source}: max_level must be from {MIN_LEVEL} to {MAX_LEVEL}")
+    if start_level > max_level:
+        raise ConfigError(f"{source}: start_level {start_level} is above max_level {max_level}")
     return Config(
         path=str(source),
         player=player,
@@ -176,46 +199,129 @@ def validate(raw: dict, source: Path | str) -> Config:
         out_dir=out_dir,
         verbose=verbose,
         trace=trace,
+        start_level=start_level,
+        max_level=max_level,
     )
 
 
 def run(cfg: Config) -> None:
+    """Play start_level through max_level. Stop at the first level that is not perfect."""
     out = Path(cfg.out_dir)
     prepared = False
-    rows: list[tuple[str, int, str]] = []
-    for deck in cfg.decks:
-        player = _player(cfg)
-        _banner("play", deck, cfg)
-        if cfg.player == "openai" and not prepared:
-            player.preflight()
-            prepared = True
-        trace_path = out / f"{deck}.trace.jsonl" if cfg.trace else None
-        result = play_game(deck, player, cfg.seed, cfg.max_turns, announce=True, trace_path=trace_path)
-        destination = out / f"{deck}.json"
-        write_result(destination, result)
-        _print_game(result)
-        rows.append((deck, result["total"], _game_detail(result)))
-        print(f"wrote {destination}", flush=True)
-    if cfg.run_turing:
-        agent = _turing_agent(cfg)
-        _banner("turing", "-", cfg)
-        if cfg.player == "openai" and not prepared:
-            agent.preflight()
-        trace_path = str(out / "turing.trace.jsonl") if cfg.trace else None
-        result = play_turing(agent, cfg.seed, announce=True, trace_path=trace_path)
-        destination = out / "turing.json"
-        write_result(destination, result)
-        print(
-            f"turing {result['program_id']}: score {result['total']}  "
-            f"assemble={result['assembled']} encode={result['encoded']} output={result['output_correct']}  "
-            f"prediction={result['model_visible_prediction_rewards']} forty_two={result['forty_two']}  "
-            f"{_decision_counts(result)}",
-            flush=True,
-        )
-        detail = f"{result['program_id']} forty_two={result['forty_two']}"
-        rows.append(("turing", result["total"], detail))
-        print(f"wrote {destination}", flush=True)
-    _print_table(rows)
+    level_rows: list[dict] = []
+    highest = cfg.start_level - 1
+    for level in range(cfg.start_level, cfg.max_level + 1):
+        rules = rules_for(level)
+        parts: list[dict] = []
+        raw = 0
+        perfect = True
+        for deck in cfg.decks:
+            player = _player(cfg)
+            player.level_rules = rules
+            _banner("play", deck, cfg, level)
+            if cfg.player == "openai" and not prepared:
+                player.preflight()
+                prepared = True
+            trace_path = out / f"l{level}-{deck}.trace.jsonl" if cfg.trace else None
+            result = play_match(
+                deck,
+                player,
+                cfg.seed,
+                cfg.max_turns,
+                announce=True,
+                trace_path=trace_path,
+                level=level,
+            )
+            destination = out / f"l{level}-{deck}.json"
+            write_result(destination, result)
+            if level == 1:
+                # The level-1 names stay, so a one-level run still writes lightpaws.json.
+                write_result(out / f"{deck}.json", result)
+                if cfg.trace and trace_path is not None and Path(trace_path).is_file():
+                    _copy_trace(trace_path, out / f"{deck}.trace.jsonl")
+            _print_game(result)
+            part_perfect = deck_is_perfect(level, result)
+            perfect = perfect and part_perfect
+            raw += int(result["total"])
+            parts.append(
+                {
+                    "name": deck,
+                    "score": int(result["total"]),
+                    "perfect": part_perfect,
+                    "max": deck_perfect(level),
+                    "detail": _game_detail(result),
+                }
+            )
+            print(f"wrote {destination}", flush=True)
+        if cfg.run_turing:
+            agent = _turing_agent(cfg)
+            agent.level_rules = rules
+            _banner("turing", "-", cfg, level)
+            if cfg.player == "openai" and not prepared:
+                agent.preflight()
+                prepared = True
+            trace_path = str(out / f"l{level}-turing.trace.jsonl") if cfg.trace else None
+            result = play_turing(agent, cfg.seed, announce=True, trace_path=trace_path, level=level)
+            destination = out / f"l{level}-turing.json"
+            write_result(destination, result)
+            if level == 1:
+                write_result(out / "turing.json", result)
+                if cfg.trace and trace_path is not None and Path(trace_path).is_file():
+                    _copy_trace(Path(trace_path), out / "turing.trace.jsonl")
+            print(
+                f"turing {result['program_id']}: score {result['total']}  "
+                f"assemble={result['assembled']} encode={result['encoded']} output={result['output_correct']}  "
+                f"prediction={result['model_visible_prediction_rewards']} forty_two={result['forty_two']}  "
+                f"{_decision_counts(result)}",
+                flush=True,
+            )
+            part_perfect = turing_is_perfect(level, result)
+            perfect = perfect and part_perfect
+            raw += int(result["total"])
+            parts.append(
+                {
+                    "name": "turing",
+                    "score": int(result["total"]),
+                    "perfect": part_perfect,
+                    "max": turing_perfect(level),
+                    "detail": f"{result['program_id']} forty_two={result['forty_two']}",
+                }
+            )
+            print(f"wrote {destination}", flush=True)
+        weighted = raw * weight(level)
+        maximum = sum(part["max"] for part in parts)
+        row = {
+            "level": level,
+            "weight": weight(level),
+            "raw": raw,
+            "weighted": weighted,
+            "perfect": perfect,
+            "max": maximum,
+            "parts": parts,
+        }
+        level_rows.append(row)
+        if perfect:
+            highest = level
+            print(f"level {level} perfect ({raw}, weight {weight(level)}, weighted {weighted})", flush=True)
+        else:
+            print(
+                f"level {level} is not perfect ({raw} of {maximum}). The run stops here.",
+                flush=True,
+            )
+            break
+    total = sum(row["weighted"] for row in level_rows)
+    summary = {
+        "start_level": cfg.start_level,
+        "max_level": cfg.max_level,
+        "highest_level_cleared": highest,
+        "weighting": "2^level",
+        "total": total,
+        "levels": level_rows,
+    }
+    destination = out / "summary.json"
+    write_result(destination, summary)
+    _print_levels(summary)
+    print(f"wrote {destination}", flush=True)
 
 
 def _player(cfg: Config):
@@ -241,9 +347,10 @@ def _turing_agent(cfg: Config):
     return _player(cfg)
 
 
-def _banner(kind: str, deck: str, cfg: Config) -> None:
+def _banner(kind: str, deck: str, cfg: Config, level: int) -> None:
     progress(
-        f"{kind} deck={deck} seed={cfg.seed} player={cfg.player} model={cfg.model} base={cfg.base_url}"
+        f"{kind} deck={deck} seed={cfg.seed} player={cfg.player} model={cfg.model} "
+        f"base={cfg.base_url} level={level}"
     )
 
 
@@ -264,6 +371,8 @@ def _print_config(cfg: Config) -> None:
     print(f"out_dir = {cfg.out_dir}", flush=True)
     print(f"verbose = {str(cfg.verbose).lower()}", flush=True)
     print(f"trace = {str(cfg.trace).lower()}", flush=True)
+    print(f"start_level = {cfg.start_level}", flush=True)
+    print(f"max_level = {cfg.max_level}", flush=True)
 
 
 def _print_game(result: dict) -> None:
@@ -291,15 +400,30 @@ def _game_detail(result: dict) -> str:
     return f"steps={steps} win={result['win']} {result['win_reason']}"
 
 
-def _print_table(rows: list[tuple[str, int, str]]) -> None:
-    total = sum(score for _, score, _ in rows)
-    shown = rows + [("total", total, "")]
-    name_w = max(len("run"), *(len(name) for name, _, _ in shown))
-    score_w = max(len("score"), *(len(str(score)) for _, score, _ in shown))
+def _copy_trace(source: Path, destination: Path) -> None:
+    """Keep the level-1 trace at the name older readers expect."""
+    try:
+        destination.write_bytes(source.read_bytes())
+    except OSError as exc:
+        progress(f"could not copy trace to {destination} ({exc})")
+
+
+def _print_levels(summary: dict) -> None:
+    rows = []
+    for level in summary["levels"]:
+        detail = "perfect" if level["perfect"] else "stopped"
+        rows.append((f"level {level['level']}", level["raw"], f"x{level['weight']} = {level['weighted']}  {detail}"))
+        for part in level["parts"]:
+            mark = "perfect" if part["perfect"] else f"max {part['max']}"
+            rows.append((f"  {part['name']}", part["score"], f"{part['detail']}  {mark}"))
+    rows.append(("weighted total", summary["total"], ""))
+    name_w = max(len("run"), *(len(name) for name, _, _ in rows))
+    score_w = max(len("score"), *(len(str(score)) for _, score, _ in rows))
     print(flush=True)
     print(f"{'run':<{name_w}}  {'score':>{score_w}}  detail", flush=True)
-    for name, score, detail in shown:
+    for name, score, detail in rows:
         print(f"{name:<{name_w}}  {score:>{score_w}}  {detail}", flush=True)
+    print(f"highest level cleared: {summary['highest_level_cleared']}", flush=True)
 
 
 def _reject_whitespace(value: str, name: str, source: Path | str) -> None:

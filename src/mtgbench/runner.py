@@ -8,8 +8,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from mtgbench.decks import CHAIN_STEPS
+from mtgbench.draft import PLAYABLE, play_draft
 from mtgbench.engine import ILLEGAL_POINTS, Game
-from mtgbench.players import ScriptedBot
+from mtgbench.levels import rules_for
+from mtgbench.players import ActiveBot, ScriptedBot
 from mtgbench.progress import progress
 
 # A hostile completion can return megabytes of reasoning on every priority pass.
@@ -33,9 +36,14 @@ def play_game(
     max_turns: int = 18,
     announce: bool = False,
     trace_path: str | Path | None = None,
+    level: int = 1,
+    deck_list: list[str] | None = None,
 ) -> dict[str, Any]:
-    game = Game(deck, seed=seed, max_turns=max_turns)
-    bot = ScriptedBot()
+    rules = rules_for(level)
+    if deck_list is not None and len(deck_list) < PLAYABLE:
+        return _forfeit(deck, seed, level, player, "deck has fewer than 20 cards")
+    game = Game(deck, seed=seed, max_turns=max_turns, level=level, deck_list=deck_list)
+    bot = ActiveBot() if rules.active_opponent else ScriptedBot()
     player.game = game
     bot.game = game
     decisions = []
@@ -70,6 +78,7 @@ def play_game(
             elif announce and actor == 0 and not getattr(agent, "logs_progress", False):
                 progress(f"call {elapsed:.1f}s {choice.type}: {choice.desc}")
             if actor == 0:
+                game.advance_view()
                 decisions.append(
                     {
                         "turn": game.turn,
@@ -100,11 +109,90 @@ def play_game(
         game.illegal_penalties = illegal
     result = game.score()
     result["seed"] = seed
+    result["level"] = level
     result["player"] = type(player).__name__
     result["transcript"] = game.transcript
     result["decisions"] = decisions
     result.update(_player_stat_delta(player, stats_before))
     return result
+
+
+def play_match(
+    deck: str,
+    player,
+    seed: int = 1,
+    max_turns: int = 18,
+    announce: bool = False,
+    trace_path: str | Path | None = None,
+    level: int = 1,
+) -> dict[str, Any]:
+    """One deck at one level. Levels 4 and 5 build the deck before the game."""
+    rules = rules_for(level)
+    player.level_rules = rules
+    draft = None
+    deck_list = None
+    if rules.deckbuild:
+        draft = play_draft(player, deck, seed=seed, level=level)
+        if not draft["playable"]:
+            result = _forfeit(deck, seed, level, player, "deck was not long enough to play")
+            _attach_draft(result, draft)
+            return result
+        deck_list = draft["list"]
+    result = play_game(
+        deck,
+        player,
+        seed=seed,
+        max_turns=max_turns,
+        announce=announce,
+        trace_path=trace_path,
+        level=level,
+        deck_list=deck_list,
+    )
+    if draft is not None:
+        _attach_draft(result, draft)
+    else:
+        result["deck_points"] = 0
+    return result
+
+
+def _attach_draft(result: dict[str, Any], draft: dict[str, Any]) -> None:
+    result["deck_legal"] = draft["legal"]
+    result["deck_quality"] = draft["quality"]
+    result["deck_points"] = draft["points"]
+    result["deck_list"] = draft["list"]
+    result["deck_reasons"] = draft["reasons"]
+    result["total"] = int(result.get("total", 0) or 0) + int(draft["points"])
+
+
+def _forfeit(deck: str, seed: int, level: int, player, reason: str) -> dict[str, Any]:
+    return {
+        "deck": deck,
+        "level": level,
+        "seed": seed,
+        "player": type(player).__name__,
+        "steps_done": [],
+        "steps_total": len(CHAIN_STEPS[deck]),
+        "step_points": 0,
+        "win": False,
+        "win_points": 0,
+        "winner": 1,
+        "win_reason": reason,
+        "illegal_penalties": 0,
+        "illegal_points": 0,
+        "tracking_faults": 0,
+        "resource_faults": 0,
+        "fault_points": 0,
+        "total": 0,
+        "turns": 0,
+        "life": [20, 20],
+        "transcript": [],
+        "decisions": [],
+        "retries": 0,
+        "fallbacks": 0,
+        "empty_replies": 0,
+        "truncated_replies": 0,
+        "deck_points": 0,
+    }
 
 
 def _player_stats(player) -> dict[str, int]:

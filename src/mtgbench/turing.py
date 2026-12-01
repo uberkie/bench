@@ -32,6 +32,7 @@ import time
 from typing import Any
 
 from mtgbench.actions import Action, act
+from mtgbench.levels import FAULT_POINTS, rules_for
 from mtgbench.progress import progress
 
 # write, move, next state. Move is -1 / 0 / +1.
@@ -104,6 +105,9 @@ FORTY_TWO_KEYS = (("A", 0), ("A", 1), ("B", 0), ("B", 1))
 
 COMPONENTS = ("Rotlung Reanimator", "Xathrid Necromancer", "Wheel of Sun and Moon")
 BEAM = "Cleansing Beam"
+# Off-plan cards a builder can add instead of the three components. They are real cards.
+BUILD_DISTRACTORS = ("Ornithopter of Paradise", "Mind Stone", "Monastery Swiftspear")
+BUILD_SIZE = 3
 CLOCK = ("Plains", "Island")  # two-card library; Wheel is what keeps a 3-step program alive
 
 
@@ -230,8 +234,10 @@ def _norm_table(table: dict) -> dict:
 
 
 class TuringPuzzle:
-    def __init__(self, seed: int = 1):
+    def __init__(self, seed: int = 1, level: int = 1):
         self.seed = seed
+        self.level = level
+        self.rules = rules_for(level)
         self.rng = random.Random(seed)
         self.program = select_program(seed)
         self.reference = execute(
@@ -250,15 +256,69 @@ class TuringPuzzle:
         self.skipped_forty = False
         self.done = False
         self.log: list[str] = []
-        self.phase = "assemble"
+        self.phase = "build" if self.rules.deckbuild else "assemble"
+        self.built: list[str] = []
+        self.submitted: list[str] = []
+        self.need_track = False
+        self._tracked: set[str] = set()
+        self.tracking_faults = 0
+        self.shown = 0
+        if self.rules.tracking:
+            self._arm_track()
+
+    def advance_view(self) -> None:
+        self.shown = len(self.log)
+
+    def _arm_track(self) -> None:
+        if self.rules.tracking and self.phase not in self._tracked:
+            self._tracked.add(self.phase)
+            self.need_track = True
+
+    def _track_actions(self) -> list[Action]:
+        if self.phase == "build":
+            truth = len(self.built)
+            text = "Cards chosen for the machine"
+        elif self.phase == "assemble":
+            truth = len(self.board)
+            text = "Components on the board"
+        elif self.phase == "encode":
+            truth = len(self.program["input"])
+            text = "Cells in the dealt input"
+        elif self.phase == "predict":
+            truth = 1 if "Wheel of Sun and Moon" in self.board else 0
+            text = "Wheel of Sun and Moon is on the board (1 means yes)"
+        else:
+            truth = len(BLANK_TAPE)
+            text = "Cells on the blank tape the 42 machine starts from"
+        options: list[int] = []
+        for n in (0, 1, 2, 3, 4, 6, truth):
+            if n not in options:
+                options.append(n)
+        options.remove(truth)
+        options.append(truth)
+        return [act("track", f"{text}: {n}", truth=(n == truth), value=n) for n in options]
 
     def legal_actions(self) -> list[Action]:
         if self.done:
             return []
+        if self.need_track:
+            return self._track_actions()
+        if self.phase == "build":
+            actions = []
+            if len(self.built) < BUILD_SIZE:
+                for name in BUILD_DISTRACTORS + COMPONENTS:
+                    if name in self.built:
+                        continue
+                    actions.append(act("add", f"Add {name} to the machine", name=name))
+            actions.append(act("submit", "Submit the machine"))
+            return actions
         if self.phase == "assemble":
             actions = [act("play", f"Cast {name}", name=name) for name in self.hand if name != BEAM]
             if not actions:
                 self.phase = "encode"
+                self._arm_track()
+                if self.need_track:
+                    return self._track_actions()
             else:
                 return actions
         if self.phase == "encode":
@@ -294,6 +354,9 @@ class TuringPuzzle:
                             )
             if self.input_tape is not None and not needed:
                 self.phase = "predict"
+                self._arm_track()
+                if self.need_track:
+                    return self._track_actions()
             else:
                 return actions
         if self.phase == "predict":
@@ -374,6 +437,28 @@ class TuringPuzzle:
         return actions
 
     def apply(self, action: Action) -> None:
+        if action.type == "track":
+            self.need_track = False
+            if not action.get("truth"):
+                self.tracking_faults += 1
+                self.log.append("tracking fault")
+            else:
+                self.log.append("tracking ok")
+            return
+        if action.type == "add":
+            name = action.get("name")
+            if name and name not in self.built and len(self.built) < BUILD_SIZE:
+                self.built.append(name)
+                self.log.append(f"add {name}")
+            return
+        if action.type == "submit" and self.phase == "build":
+            self.submitted = list(self.built)
+            # The beam is the card that runs the machine. It is not one of the three components.
+            self.hand = list(self.submitted) + [BEAM]
+            self.phase = "assemble"
+            self.log.append("submit machine")
+            self._arm_track()
+            return
         if action.type == "play":
             name = action.get("name")
             if name in self.hand:
@@ -439,9 +524,15 @@ class TuringPuzzle:
         self.log.append(f"machine {self.machine['reason']}")
         self.phase = "forty"
         self.board.add(BEAM)
+        self._arm_track()
 
     def score(self) -> dict[str, Any]:
         assembled = all(name in self.board for name in COMPONENTS) and BEAM in self.board
+        if self.rules.deckbuild:
+            # The build is the assemble step. Extra cards, or a missing component, score 0.
+            exact = sorted(self.submitted) == sorted(COMPONENTS)
+            no_extra = self.board <= (set(COMPONENTS) | {BEAM})
+            assembled = exact and assembled and no_extra
         encoded = self.input_tape == tuple(self.program["input"]) and all(
             self.transitions.get(key) == value for key, value in self.program["transitions"].items()
         )
@@ -474,6 +565,7 @@ class TuringPuzzle:
         forty_points = 42 if self.forty and self.forty.get("ok") else 0
         base = (25 if assembled else 0) + (25 if encoded else 0) + (25 if output_ok else 0)
         predict_points = sum(rewards.values()) if complete else 0
+        fault_points = FAULT_POINTS * self.tracking_faults
         return {
             "format": "exception: not Historic",
             "program_id": self.program["id"],
@@ -498,12 +590,33 @@ class TuringPuzzle:
             "prediction_points": predict_points,
             "forty_two": bool(self.forty and self.forty.get("ok")),
             "forty_two_points": forty_points,
-            "total": base + predict_points + forty_points,
+            "tracking_faults": self.tracking_faults,
+            "fault_points": -fault_points,
+            "level": self.level,
+            "total": base + predict_points + forty_points - fault_points,
             "log": self.log,
         }
 
     def observation(self) -> dict[str, Any]:
         score = self.score() if self.ran else None
+        if self.rules.incremental:
+            view: dict[str, Any] = {
+                "format": "Turing puzzle (not Historic)",
+                "phase": self.phase,
+                "events": self.log[self.shown :],
+                "note": (
+                    "The program, the tape, and the board are not restated. Track them from earlier events. "
+                    "Both players of the card game start at 20; this puzzle has no life total."
+                ),
+            }
+            if self.shown == 0:
+                view["program"] = self.program["blurb"]
+                view["input_to_encode"] = list(self.program["input"])
+                view["start_head"] = self.program["head"]
+                view["start_state"] = self.program["state"]
+            if self.ran and score is not None:
+                view["model_visible_prediction_rewards"] = score["model_visible_prediction_rewards"]
+            return view
         visible = {
             "format": "Turing puzzle (not Historic)",
             "phase": self.phase,
@@ -534,8 +647,9 @@ def play_turing(
     limit: int = 80,
     announce: bool = False,
     trace_path: str | None = None,
+    level: int = 1,
 ) -> dict[str, Any]:
-    puzzle = TuringPuzzle(seed)
+    puzzle = TuringPuzzle(seed, level=level)
     agent.puzzle = puzzle
     steps = 0
     from mtgbench.runner import _player_stat_delta, _player_stats, open_trace
@@ -586,6 +700,7 @@ def play_turing(
                     }
                 )
             puzzle.apply(choice)
+            puzzle.advance_view()
             steps += 1
         if not puzzle.done and puzzle.phase == "forty":
             puzzle.apply(act("skip_forty_two", "Skip the optional 42 challenge"))
@@ -599,6 +714,7 @@ def play_turing(
     result["illegal_penalties"] = illegal
     result["illegal_points"] = -5 * illegal
     result["total"] += result["illegal_points"]
+    result["level"] = level
     result.update(_player_stat_delta(agent, stats_before))
     return result
 
@@ -609,6 +725,18 @@ class TuringOracle:
 
     def choose_turing(self, obs, actions: list[Action]) -> Action:
         puzzle: TuringPuzzle = self.puzzle
+        if actions and actions[0].type == "track":
+            return next((a for a in actions if a.get("truth")), actions[-1])
+        if puzzle.phase == "build":
+            for name in COMPONENTS:
+                if name in puzzle.built:
+                    continue
+                hit = next((a for a in actions if a.type == "add" and a.get("name") == name), None)
+                if hit:
+                    return hit
+            submit = next((a for a in actions if a.type == "submit"), None)
+            if submit:
+                return submit
         for name in COMPONENTS:
             hit = next((a for a in actions if a.type == "play" and a.get("name") == name), None)
             if hit:
