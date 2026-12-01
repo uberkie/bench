@@ -57,6 +57,8 @@ python3 run.py other.toml
 
 `think = false` adds `"reasoning_effort": "none"` to that request. That is the field Ollama's OpenAI-compatible endpoint uses to turn a thinking trace off (the same field an OpenAI SDK client would pass through `extra_body`). `think = true`, and leaving the key out, leaves the model's own default. A thinking model can spend the whole completion on its trace and return an empty `content` while the answer sits in `reasoning` or `reasoning_content`. When `content` is empty, the adapter reads that field.
 
+A 400 that rejects `max_tokens` and names `max_completion_tokens` is retried with that field, and later requests keep it. A 400 that rejects `reasoning_effort` is retried without the field, and thinking stays at the model default. A reply with two different action ids is rejected and retried instead of taking the later one.
+
 A 22-turn game on a 7B model can take tens of minutes, because every priority pass is a separate completion and the first one also loads the model. The process is quiet only while a single request is in flight. `player = "oracle"` or `player = "random"` needs no server. The oracle knows each deck's line. Random picks uniformly.
 
 At each decision the model receives JSON: format, life, phase, its hand and the battlefield with Oracle text, graveyards, the stack, and the legal actions as `{id, type, description}`. Ids start at 0, and that `id` is the integer `{"action_id": N}` must use. The same digits in a string are the same id. The parser also accepts that object inside a code fence or surrounding text, skips a `<think>...</think>` block when the answer follows it, and accepts a reply that is only the integer.
