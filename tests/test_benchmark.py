@@ -41,7 +41,7 @@ def _pump(game: Game, limit: int = 40) -> None:
             return
         actions = game.legal_actions()
         if game.phase == "declare_attackers" and not game.combat_locked:
-            game.apply(next(a for a in actions if a.type == "attack"))
+            game.apply(next(a for a in actions if a.type == "attack" and not a.get("attackers")))
             continue
         if game.phase == "declare_blockers" and not game.combat_locked:
             game.apply(next(a for a in actions if a.type == "block"))

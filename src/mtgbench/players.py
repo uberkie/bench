@@ -702,7 +702,10 @@ def _action_instructions(kind: str, count: int) -> str:
     rule = (
         f"Legal action ids: {_id_list(count)}. "
         'Reply with JSON {"action_id": <id>} using one of those ids. '
-        "Ids start at 0 and are the id field of each legal action."
+        "Ids start at 0 and are the id field of each legal action. "
+        "A number labeled object is not an action id. "
+        "Spells pay their mana cost automatically from your mana pool and untapped lands. "
+        "Floating mana is optional, and unused mana empties at the end of the step."
     )
     if kind.startswith("Turing"):
         return (
@@ -909,8 +912,19 @@ def _as_text(value: Any) -> str:
     return str(value)
 
 
-def _reply_from_choice(choice: dict) -> str:
-    """Prefer message content, and use the reasoning field when content is empty."""
+def _reasoning_text(message: Any, choice: Any) -> str:
+    """Reasoning traces. Ollama uses reasoning, reasoning_content, or thinking."""
+    for source in (message, choice):
+        if not isinstance(source, dict):
+            continue
+        for key in ("reasoning", "reasoning_content", "thinking"):
+            text = _as_text(source.get(key))
+            if text.strip():
+                return text
+    return ""
+
+
+def _message_parts(choice: dict) -> dict[str, Any]:
     message = choice.get("message")
     if isinstance(message, str):
         content = message
@@ -920,16 +934,122 @@ def _reply_from_choice(choice: dict) -> str:
     else:
         content = ""
         message = {}
-    if content.strip():
-        return content
-    for source in (message, choice):
-        if not isinstance(source, dict):
+    finish = choice.get("finish_reason") if isinstance(choice, dict) else None
+    return {"content": content, "reasoning": _reasoning_text(message, choice), "finish_reason": finish}
+
+
+def _reply_from_choice(choice: dict) -> str:
+    """Prefer message content, and use a reasoning or thinking field when content is empty."""
+    if not isinstance(choice, dict):
+        return ""
+    parts = _message_parts(choice)
+    if parts["content"].strip():
+        return parts["content"]
+    if parts["reasoning"].strip():
+        return parts["reasoning"]
+    return parts["content"]
+
+
+def _complete_action_object(text: str) -> bool:
+    """True when the reply contains a finished JSON object with an action_id.
+
+    A truncated completion can still contain a bare integer or a cut-off
+    `"action_id": 89`. That number is not an answer.
+    """
+    if not text or text.startswith("__transport_error__"):
+        return False
+    outside, inside = _split_think(text)
+    return _decoded_action_object(outside) or _decoded_action_object(inside)
+
+
+def _decoded_action_object(text: str) -> bool:
+    decoder = json.JSONDecoder()
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] != "{":
+            index += 1
             continue
-        for key in ("reasoning", "reasoning_content"):
-            text = _as_text(source.get(key))
-            if text.strip():
-                return text
-    return content
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except (json.JSONDecodeError, ValueError, RecursionError, OverflowError):
+            index += 1
+            continue
+        found: list[int] = []
+        if _collect_action_ids(value, found):
+            return True
+        index = max(end, index + 1)
+    return False
+
+
+def _choice_index(choice: ActionChoice, actions: list[Action]) -> int | None:
+    if choice.action is None:
+        return None
+    for index, action in enumerate(actions):
+        if action.type == choice.action.type and action.fields == choice.action.fields:
+            return index
+    return None
+
+
+def _fallback_action(actions: list[Action]) -> Action:
+    """Parse failure passes, or declares no attackers. It does not take id 0."""
+    passed = _pass(actions)
+    if passed is not None:
+        return passed
+    for action in actions:
+        if action.type == "attack" and not action.get("attackers"):
+            return action
+        if action.type == "block" and not action.get("blocks"):
+            return action
+    return actions[0]
+
+
+def _position_summary(obs: dict) -> dict:
+    """The board a small model needs, ahead of the full Oracle-text position."""
+    if not isinstance(obs, dict):
+        return {}
+    summary: dict[str, Any] = {}
+    for key in ("turn", "phase", "life", "mana_pool", "active_player", "priority", "land_played"):
+        if key in obs:
+            summary[key] = obs.get(key)
+    hand = obs.get("hand")
+    if isinstance(hand, list) and hand and isinstance(hand[0], dict):
+        summary["hand"] = [
+            {
+                "name": card.get("name"),
+                "mana_cost": card.get("mana_cost"),
+                "mana_value": card.get("mana_value"),
+                "types": card.get("types"),
+            }
+            for card in hand
+            if isinstance(card, dict)
+        ]
+    elif isinstance(hand, list):
+        summary["hand"] = list(hand)
+    battlefield = obs.get("battlefield")
+    if isinstance(battlefield, dict):
+
+        def brief(side: str) -> list:
+            rows = []
+            for card in battlefield.get(side) or []:
+                if not isinstance(card, dict):
+                    rows.append(card)
+                    continue
+                rows.append(
+                    {
+                        "name": card.get("name"),
+                        "object": card.get("uid"),
+                        "tapped": card.get("tapped"),
+                        "summoning_sick": card.get("summoning_sick"),
+                        "power": card.get("power"),
+                        "toughness": card.get("toughness"),
+                        "attachments": card.get("attachments"),
+                    }
+                )
+            return rows
+
+        summary["battlefield"] = {"you": brief("you"), "opponent": brief("opponent")}
+    return summary
 
 
 def _excerpt(content: str, limit: int = 500) -> str:
@@ -983,6 +1103,14 @@ class OpenAIPlayer:
         self.game = None
         self.puzzle = None
         self.illegal = 0
+        self.retries_used = 0
+        self.fallbacks = 0
+        self.empty_replies = 0
+        self.truncated_replies = 0
+        self.last_decision: dict | None = None
+        self._last_content = ""
+        self._last_reasoning = ""
+        self._last_finish: str | None = None
 
     def preflight(self) -> None:
         """One tiny completion so a dead server or a missing model fails immediately."""
@@ -1005,25 +1133,101 @@ class OpenAIPlayer:
             raise RuntimeError("no legal actions")
         listing = [{"id": i, "type": a.type, "description": a.desc} for i, a in enumerate(actions)]
         instructions = _action_instructions(str(obs.get("format") or ""), len(actions))
-        prompt = {"instructions": instructions, "position": obs, "legal_actions": listing}
+        # Summary and the legal list come before the full Oracle text so a short
+        # context still sees the hand, the mana, and the ids.
+        prompt = {
+            "instructions": instructions,
+            "summary": _position_summary(obs),
+            "legal_actions": listing,
+            "position": obs,
+        }
         last_error = ""
+        attempts: list[dict] = []
         for attempt in range(self.retries + 1):
             started = time.perf_counter()
             content = self._complete(prompt, last_error)
             elapsed = time.perf_counter() - started
             if self.verbose and self.announce:
                 progress(f"model raw {elapsed:.1f}s {content!r}")
-            parsed = parse_model_action(content, actions)
+            raw_content = self._last_content
+            raw_reasoning = self._last_reasoning
+            finish = self._last_finish
+            truncated = finish == "length" and not _complete_action_object(content)
+            empty = not content.strip()
+            if empty:
+                self.empty_replies += 1
+            if truncated:
+                self.truncated_replies += 1
+            parsed = ActionChoice() if truncated or empty else parse_model_action(content, actions)
+            record = {
+                "content": raw_content,
+                "reasoning": raw_reasoning,
+                "finish_reason": finish,
+                "empty_content": not str(raw_content).strip(),
+                "truncated": truncated,
+                "parsed_id": None if truncated or empty else _choice_index(parsed, actions),
+                "illegal_id": None if truncated or empty else parsed.illegal_id,
+                "ambiguous": [] if truncated or empty else list(parsed.ambiguous),
+            }
             if parsed.action is not None:
+                record["status"] = "ok"
+                attempts.append(record)
                 self._note(f"model {elapsed:.1f}s {parsed.action.type}: {parsed.action.desc}")
+                self._remember(prompt, listing, actions, attempts, parsed.action, fallback=False)
                 return parsed.action
-            last_error = _failure_reason(content, actions, parsed.illegal_id, parsed.ambiguous)
+            if truncated:
+                last_error = (
+                    'reply was truncated (finish_reason=length) before a complete {"action_id": N}. '
+                    f"Legal action ids: {_legal_ids(actions)}."
+                )
+            elif empty:
+                last_error = (
+                    "reply content was empty"
+                    + (" and no reasoning or thinking text was returned" if not raw_reasoning.strip() else "")
+                    + f". Legal action ids: {_legal_ids(actions)}."
+                )
+            else:
+                last_error = _failure_reason(content, actions, parsed.illegal_id, parsed.ambiguous)
+            record["status"] = "retry" if attempt < self.retries else "fallback"
+            attempts.append(record)
             if attempt < self.retries:
+                self.retries_used += 1
                 self._note(f"model {elapsed:.1f}s retry: {last_error}")
         self.illegal += 1
-        fallback = _pass(actions) or actions[0]
+        self.fallbacks += 1
+        fallback = _fallback_action(actions)
         self._note(f"model penalty: {last_error}; taking {fallback.type}: {fallback.desc}")
+        self._remember(prompt, listing, actions, attempts, fallback, fallback=True)
         return fallback
+
+    def _remember(
+        self,
+        prompt: dict,
+        listing: list[dict],
+        actions: list[Action],
+        attempts: list[dict],
+        chosen: Action,
+        *,
+        fallback: bool,
+    ) -> None:
+        chosen_id = _choice_index(ActionChoice(action=chosen), actions)
+        parsed_id = None if fallback else chosen_id
+        last = attempts[-1] if attempts else {}
+        self.last_decision = {
+            "prompt": prompt,
+            "legal_actions": listing,
+            "raw_content": last.get("content"),
+            "raw_reasoning": last.get("reasoning"),
+            "parsed_id": parsed_id,
+            "retry": any(item.get("status") == "retry" for item in attempts),
+            "penalty": fallback,
+            "fallback": fallback,
+            "empty_content": bool(last.get("empty_content")),
+            "truncated": bool(last.get("truncated")),
+            "attempts": attempts,
+            "chosen_id": chosen_id,
+            "chosen": {"id": chosen_id, "type": chosen.type, "description": chosen.desc},
+        }
 
     def _note(self, message: str) -> None:
         if self.announce:
@@ -1092,8 +1296,16 @@ class OpenAIPlayer:
         return changed
 
     def _complete(self, prompt: dict, error: str) -> str:
+        self._last_content = ""
+        self._last_reasoning = ""
+        self._last_finish = None
+
+        def failed(text: str) -> str:
+            self._last_content = text
+            return text
+
         if not self.key:
-            return "__transport_error__ api_key is empty"
+            return failed("__transport_error__ api_key is empty")
         messages = [
             {"role": "system", "content": _SYSTEM},
             {"role": "user", "content": json.dumps(prompt)},
@@ -1102,13 +1314,17 @@ class OpenAIPlayer:
             messages.append({"role": "user", "content": error + ' Reply with {"action_id": N}.'})
         payload = self._post(messages, self.max_tokens)
         if isinstance(payload, str):
-            return payload
+            return failed(payload)
         try:
             choice = payload["choices"][0]
         except (KeyError, IndexError, TypeError) as exc:
-            return f"__transport_error__ {exc}"
+            return failed(f"__transport_error__ {exc}")
         if not isinstance(choice, dict):
-            return "__transport_error__ malformed completion"
+            return failed("__transport_error__ malformed completion")
+        parts = _message_parts(choice)
+        self._last_content = parts["content"]
+        self._last_reasoning = parts["reasoning"]
+        self._last_finish = parts["finish_reason"]
         return _reply_from_choice(choice)
 
 

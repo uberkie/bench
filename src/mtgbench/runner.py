@@ -21,7 +21,14 @@ def _same(choice, action) -> bool:
     return choice.type == action.type and choice.fields == action.fields
 
 
-def play_game(deck: str, player, seed: int = 1, max_turns: int = 18, announce: bool = False) -> dict[str, Any]:
+def play_game(
+    deck: str,
+    player,
+    seed: int = 1,
+    max_turns: int = 18,
+    announce: bool = False,
+    trace_path: str | Path | None = None,
+) -> dict[str, Any]:
     game = Game(deck, seed=seed, max_turns=max_turns)
     bot = ScriptedBot()
     player.game = game
@@ -29,6 +36,10 @@ def play_game(deck: str, player, seed: int = 1, max_turns: int = 18, announce: b
     decisions = []
     steps = 0
     announced_turn = None
+    if trace_path is not None:
+        dest = Path(trace_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("")
     while not game.over and steps < game.decision_cap:
         if announce and game.turn != announced_turn:
             announced_turn = game.turn
@@ -60,6 +71,8 @@ def play_game(deck: str, player, seed: int = 1, max_turns: int = 18, announce: b
                     "chosen": choice.as_dict(),
                 }
             )
+            if trace_path is not None:
+                append_trace(trace_path, _trace_record(game, obs, actions, choice, agent))
         try:
             game.apply(choice)
         except ValueError:
@@ -79,7 +92,53 @@ def play_game(deck: str, player, seed: int = 1, max_turns: int = 18, announce: b
     result["player"] = type(player).__name__
     result["transcript"] = game.transcript
     result["decisions"] = decisions
+    result.update(_player_stats(player))
     return result
+
+
+def _player_stats(player) -> dict[str, int]:
+    return {
+        "retries": int(getattr(player, "retries_used", 0) or 0),
+        "fallbacks": int(getattr(player, "fallbacks", 0) or 0),
+        "empty_replies": int(getattr(player, "empty_replies", 0) or 0),
+        "truncated_replies": int(getattr(player, "truncated_replies", 0) or 0),
+    }
+
+
+def _trace_record(game: Game, obs: dict, actions, choice, player) -> dict[str, Any]:
+    detail = getattr(player, "last_decision", None) or {}
+    listing = [{"id": i, "type": a.type, "description": a.desc} for i, a in enumerate(actions)]
+    chosen_id = next((i for i, action in enumerate(actions) if _same(choice, action)), None)
+    fallback = bool(detail.get("fallback"))
+    parsed_id = detail.get("parsed_id") if "parsed_id" in detail else (None if fallback else chosen_id)
+    return {
+        "turn": game.turn,
+        "phase": game.phase,
+        "life": obs.get("life", list(game.life)),
+        "mana_pool": obs.get("mana_pool", dict(game.pool[0])),
+        "hand": obs.get("hand"),
+        "battlefield": obs.get("battlefield"),
+        "prompt": detail.get("prompt"),
+        "legal_actions": detail.get("legal_actions") or listing,
+        "raw_content": detail.get("raw_content"),
+        "raw_reasoning": detail.get("raw_reasoning"),
+        "parsed_id": parsed_id,
+        "retry": bool(detail.get("retry")),
+        "penalty": bool(detail.get("penalty")),
+        "fallback": fallback,
+        "empty_content": bool(detail.get("empty_content")),
+        "truncated": bool(detail.get("truncated")),
+        "attempts": detail.get("attempts") or [],
+        "chosen_id": chosen_id,
+        "chosen": detail.get("chosen") or {"id": chosen_id, "type": choice.type, "description": choice.desc},
+    }
+
+
+def append_trace(path: str | Path, record: dict) -> None:
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, default=str) + "\n")
 
 
 def write_result(path: str | Path, payload: dict) -> None:

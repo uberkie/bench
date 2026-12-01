@@ -43,7 +43,7 @@ Nothing is installed. From the repository root, edit `bench.toml` and run:
 python3 run.py
 ```
 
-That file holds every setting: `player` (`openai`, `oracle`, or `random`), `base_url`, `api_key`, `model`, `timeout`, `max_tokens`, `think`, `seed`, `max_turns`, `decks`, `run_turing`, `out_dir`, and `verbose`. The committed file points at a local Ollama server (`http://localhost:11434/v1`, key `local`, model `inkling-mini`), plays `lightpaws`, then the Turing puzzle, and writes `results/lightpaws.json` and `results/turing.json`. There are no flags and no environment variables. A model name or URL that contains a space or a newline is rejected before anything starts, and so is a deck name that is not `eldrazi`, `jelly`, `heliod`, or `lightpaws`. `max_tokens` must be an integer of at least 1. `think` must be true or false.
+That file holds every setting: `player` (`openai`, `oracle`, or `random`), `base_url`, `api_key`, `model`, `timeout`, `max_tokens`, `think`, `seed`, `max_turns`, `decks`, `run_turing`, `out_dir`, `verbose`, and `trace`. The committed file points at a local Ollama server (`http://localhost:11434/v1`, key `local`, model `inkling-mini`), plays `lightpaws`, then the Turing puzzle, and writes `results/lightpaws.json` and `results/turing.json`. There are no flags and no environment variables. A model name or URL that contains a space or a newline is rejected before anything starts, and so is a deck name that is not `eldrazi`, `jelly`, `heliod`, or `lightpaws`. `max_tokens` must be an integer of at least 1. `think` must be true or false.
 
 Another file is the only argument:
 
@@ -51,7 +51,9 @@ Another file is the only argument:
 python3 run.py other.toml
 ```
 
-`python3 run.py` prints the resolved config, then plays each deck and, when `run_turing` is true, the Turing puzzle. Progress goes to stderr as soon as each line is ready, so a long model call does not look like a hang. Each turn prints the turn number, both life totals, and the score so far. Each decision prints the elapsed seconds and the chosen action, or the retry or penalty reason. The Turing puzzle prints one line per step. A summary table is printed at the end.
+`python3 run.py` prints the resolved config, then plays each deck and, when `run_turing` is true, the Turing puzzle. Progress goes to stderr as soon as each line is ready, so a long model call does not look like a hang. Each turn prints the turn number, both life totals, and the score so far. Each decision prints the elapsed seconds and the chosen action, or the retry or penalty reason. The Turing puzzle prints one line per step. A summary table is printed at the end. Each game line also prints how many replies were retried, how many fell back after the retry budget, how many were empty, and how many were truncated. A fallback is one penalty of −5. An empty or truncated reply is not treated as action id 0.
+
+`trace = true` (the default) writes `results/<deck>.trace.jsonl`, one JSON object per decision of the tested player. Each line has the turn and phase, the model-visible prompt, the hand, battlefield, mana pool, and life, the legal actions with the ids the model was shown, the raw content and reasoning, the parsed id, whether that decision was a retry, a penalty, or a fallback, and the chosen action. `trace = false` skips the file. The Turing puzzle writes `results/turing.trace.jsonl` the same way.
 
 `player = "openai"` posts to `{base_url}/chat/completions` with `max_tokens` (4096 in the committed file). A reply that is not a legal `action_id` is tried three times (the original call plus two retries). When the reply names an id outside the legal list, the retry includes that list. Transport errors count as failed attempts. After that the game passes when Pass is legal, otherwise it takes the first legal action, and the score loses 5 points once for that decision. Before the first move it sends one tiny completion and prints `loading model, first call may take a minute`. If the server is down or the model name is wrong, that check prints the HTTP status and body (for example `HTTP 404` or `HTTP 405`) and exits. A request that exceeds `timeout` says `timed out after 300s`. `verbose = true` prints each raw reply.
 
@@ -61,23 +63,25 @@ A 400 that rejects `max_tokens` and names `max_completion_tokens` is retried wit
 
 A 22-turn game on a 7B model can take tens of minutes, because every priority pass is a separate completion and the first one also loads the model. The process is quiet only while a single request is in flight. `player = "oracle"` or `player = "random"` needs no server. The oracle knows each deck's line. Random picks uniformly.
 
-At each decision the model receives JSON: format, life, phase, its hand and the battlefield with Oracle text, graveyards, the stack, and the legal actions as `{id, type, description}`. Ids start at 0, and that `id` is the integer `{"action_id": N}` must use. The same digits in a string are the same id. The parser also accepts that object inside a code fence or surrounding text, skips a `<think>...</think>` block when the answer follows it, and accepts a reply that is only the integer.
+At each decision the model receives JSON. A short summary comes first: life, phase, mana pool, the hand with mana costs, and both battlefields. Then the legal actions as `{id, type, description}`, then the full position with Oracle text. Ids start at 0, and that `id` is the integer `{"action_id": N}` must use. The same digits in a string are the same id. A number marked `object` in a description is a permanent's id, not an action id. The parser also accepts that object inside a code fence or surrounding text, skips a `<think>...</think>` block when the answer follows it, and accepts a reply that is only the integer. When `content` is empty it also reads `reasoning`, `reasoning_content`, and `thinking`. A reply whose `finish_reason` is `length` counts only when it contains a complete `{"action_id": N}` object; a cut-off number is a retry, then a fallback.
+
+Spells are listed before activated abilities, and optional "float mana" taps are listed after those. Pass is last, so it is not id 0 while a spell can be cast. Creature spells come before Auras, and an Aura lists your creatures before the opponent's. The text says `your` or `opponent's`. Combat lists real attacks first, largest subset first, and `Attack with nothing` last. Casting pays mana from the pool and from untapped lands automatically. Floated mana stays until both players pass on an empty stack, then it empties as the next step begins. It does not empty merely because priority passed.
 
 One seed is used for every deck in the file. The oracle finishes a chain on `jelly` at seed 7, `heliod` at 10, and `lightpaws` and `eldrazi` at 1. A single seed does not do that for every deck, because the bot's clock is real and some pieces are not tutorable in green. The Turing puzzle at seed 1 is the `paint` program.
 
 On those reference seeds the oracle scores **150** on every deck (chain + win) and the Historic total is **600**. With the Turing puzzle on seed 1 the oracle scores **147** (including 42) and the combined total is **747**.
 
-Random, seed 1, max 22 turns:
+Random draws uniformly from the same `legal_actions()` list the model sees, so it is not stuck on whichever action was printed first. Seed 1, max 22 turns, after spells are listed ahead of optional mana taps:
 
 | Deck | Score | Steps | Result |
 | --- | --- | --- | --- |
 | eldrazi | 0 | none | lost |
 | jelly | 0 | none | lost |
-| heliod | 75 | Soul Warden's lifegain only | won by attacking |
-| lightpaws | 50 | controlled Light-Paws and cast one Aura | lost |
+| heliod | 0 | none | lost |
+| lightpaws | 0 | none | lost |
 | turing (`paint`) | 35 | did not assemble the reference machine; no 42 | — |
 
-Historic total for that random run: **125**. Combined with the puzzle: **160**.
+Historic total for that random run: **0**. Combined with the puzzle: **35**. A different seed draws different indexes. The uniform draw is why a random game is not a copy of a temperature-0 model walking the top of the list.
 
 The same seed reproduces the shuffle, the smoother, the bot, and the random player.
 
@@ -291,8 +295,8 @@ These are the places the engine is narrower than the Comprehensive Rules. They a
 - The legend rule keeps the newest permanent of that name.
 - Blocker order for trample is by object id. Damage assignment is automatic: lethal to each blocker in that order (1 if deathtouch), the rest to the last blocker, or to the defending player if the attacker has trample. Menace requires two blockers.
 - Not every multi-block combination is listed once the board is wide. "Block nothing", each single block, menace pairs, and one greedy "block as many as you can" assignment are always offered.
-- Attack declarations list every subset when five or fewer creatures can attack; wider boards offer all, each singleton, and that is the set the oracle uses.
-- Mana abilities the engine will pay with automatically are tap abilities. Sacrificing an Eldrazi Spawn is a separate action, so the Fleshraker line stays visible. Floating mana is also a legal action.
+- Attack declarations list every subset when five or fewer creatures can attack; wider boards offer all, each singleton, and that is the set the oracle uses. Real attacks are listed first, largest subset first. "Attack with nothing" is last.
+- Mana abilities the engine will pay with automatically are tap abilities. Sacrificing an Eldrazi Spawn is a separate action, so the Fleshraker line stays visible. Floating mana is also a legal action, listed after spells, and the unused mana empties when the step ends.
 - Castle Garenbrig's six green can be spent only on creature spells and creature abilities. Cascading Cataracts' five-mana ability adds `{C}{C}{C}{C}{C}` rather than an arbitrary color split.
 - Cleanup discards are chosen one card at a time. The turn ends at 22 by default (`--max-turns`), or earlier if both libraries and the stack cannot end the game; a decision cap of 4000 stops a runaway stack. The same trigger source will not be queued without bound.
 - `{C}` is colorless mana. Generic costs can be paid with any color. Devoid cards have no color and are colorless spells, but their colored mana symbols still have to be paid.

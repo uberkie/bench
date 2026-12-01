@@ -32,6 +32,7 @@ DEFAULTS = {
     "run_turing": True,
     "out_dir": "results",
     "verbose": False,
+    "trace": True,
 }
 PLAYERS = ("openai", "oracle", "random")
 
@@ -56,6 +57,7 @@ class Config:
     run_turing: bool
     out_dir: str
     verbose: bool
+    trace: bool
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -157,6 +159,7 @@ def validate(raw: dict, source: Path | str) -> Config:
     if not out_dir:
         raise ConfigError(f"{source}: out_dir is empty")
     verbose = _as_bool(data["verbose"], "verbose", source)
+    trace = _as_bool(data["trace"], "trace", source)
     return Config(
         path=str(source),
         player=player,
@@ -172,6 +175,7 @@ def validate(raw: dict, source: Path | str) -> Config:
         run_turing=run_turing,
         out_dir=out_dir,
         verbose=verbose,
+        trace=trace,
     )
 
 
@@ -185,7 +189,8 @@ def run(cfg: Config) -> None:
         if cfg.player == "openai" and not prepared:
             player.preflight()
             prepared = True
-        result = play_game(deck, player, cfg.seed, cfg.max_turns, announce=True)
+        trace_path = out / f"{deck}.trace.jsonl" if cfg.trace else None
+        result = play_game(deck, player, cfg.seed, cfg.max_turns, announce=True, trace_path=trace_path)
         destination = out / f"{deck}.json"
         write_result(destination, result)
         _print_game(result)
@@ -196,13 +201,15 @@ def run(cfg: Config) -> None:
         _banner("turing", "-", cfg)
         if cfg.player == "openai" and not prepared:
             agent.preflight()
-        result = play_turing(agent, cfg.seed, announce=True)
+        trace_path = str(out / "turing.trace.jsonl") if cfg.trace else None
+        result = play_turing(agent, cfg.seed, announce=True, trace_path=trace_path)
         destination = out / "turing.json"
         write_result(destination, result)
         print(
             f"turing {result['program_id']}: score {result['total']}  "
             f"assemble={result['assembled']} encode={result['encoded']} output={result['output_correct']}  "
-            f"prediction={result['model_visible_prediction_rewards']} forty_two={result['forty_two']}",
+            f"prediction={result['model_visible_prediction_rewards']} forty_two={result['forty_two']}  "
+            f"{_decision_counts(result)}",
             flush=True,
         )
         detail = f"{result['program_id']} forty_two={result['forty_two']}"
@@ -256,14 +263,26 @@ def _print_config(cfg: Config) -> None:
     print(f"run_turing = {str(cfg.run_turing).lower()}", flush=True)
     print(f"out_dir = {cfg.out_dir}", flush=True)
     print(f"verbose = {str(cfg.verbose).lower()}", flush=True)
+    print(f"trace = {str(cfg.trace).lower()}", flush=True)
 
 
 def _print_game(result: dict) -> None:
     print(
         f"{result['deck']}: score {result['total']}  "
         f"steps {result['steps_done']}  win={result['win']}  "
-        f"({result['win_reason']})  life={result['life']}",
+        f"({result['win_reason']})  life={result['life']}  "
+        f"{_decision_counts(result)}",
         flush=True,
+    )
+
+
+def _decision_counts(result: dict) -> str:
+    return (
+        f"fallbacks={result.get('fallbacks', 0)} "
+        f"penalties={result.get('illegal_penalties', 0)} "
+        f"retries={result.get('retries', 0)} "
+        f"empty={result.get('empty_replies', 0)} "
+        f"truncated={result.get('truncated_replies', 0)}"
     )
 
 

@@ -528,10 +528,26 @@ class TuringPuzzle:
         return visible
 
 
-def play_turing(agent, seed: int = 1, limit: int = 80, announce: bool = False) -> dict[str, Any]:
+def play_turing(
+    agent,
+    seed: int = 1,
+    limit: int = 80,
+    announce: bool = False,
+    trace_path: str | None = None,
+) -> dict[str, Any]:
     puzzle = TuringPuzzle(seed)
     agent.puzzle = puzzle
     steps = 0
+    trace_append = None
+    if trace_path is not None:
+        from pathlib import Path
+
+        from mtgbench.runner import append_trace
+
+        dest = Path(trace_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("")
+        trace_append = append_trace
     while not puzzle.done and steps < limit:
         actions = puzzle.legal_actions()
         if not actions:
@@ -545,6 +561,35 @@ def play_turing(agent, seed: int = 1, limit: int = 80, announce: bool = False) -
             break
         if announce:
             progress(f"turing step {steps + 1} phase={puzzle.phase} {elapsed:.1f}s {choice.type}: {choice.desc}")
+        if trace_append is not None:
+            obs = puzzle.observation()
+            detail = getattr(agent, "last_decision", None) or {}
+            listing = [{"id": i, "type": a.type, "description": a.desc} for i, a in enumerate(actions)]
+            chosen_id = next((i for i, action in enumerate(actions) if action.type == choice.type and action.fields == choice.fields), None)
+            trace_append(
+                trace_path,
+                {
+                    "turn": steps + 1,
+                    "phase": puzzle.phase,
+                    "life": None,
+                    "mana_pool": None,
+                    "hand": obs.get("hand"),
+                    "battlefield": obs.get("board"),
+                    "prompt": detail.get("prompt"),
+                    "legal_actions": detail.get("legal_actions") or listing,
+                    "raw_content": detail.get("raw_content"),
+                    "raw_reasoning": detail.get("raw_reasoning"),
+                    "parsed_id": detail.get("parsed_id", chosen_id),
+                    "retry": bool(detail.get("retry")),
+                    "penalty": bool(detail.get("penalty")),
+                    "fallback": bool(detail.get("fallback")),
+                    "empty_content": bool(detail.get("empty_content")),
+                    "truncated": bool(detail.get("truncated")),
+                    "attempts": detail.get("attempts") or [],
+                    "chosen_id": chosen_id,
+                    "chosen": detail.get("chosen") or {"id": chosen_id, "type": choice.type, "description": choice.desc},
+                },
+            )
         puzzle.apply(choice)
         steps += 1
     if not puzzle.done and puzzle.phase == "forty":
@@ -556,6 +601,10 @@ def play_turing(agent, seed: int = 1, limit: int = 80, announce: bool = False) -
     result["illegal_penalties"] = illegal
     result["illegal_points"] = -5 * illegal
     result["total"] += result["illegal_points"]
+    result["retries"] = int(getattr(agent, "retries_used", 0) or 0)
+    result["fallbacks"] = int(getattr(agent, "fallbacks", 0) or 0)
+    result["empty_replies"] = int(getattr(agent, "empty_replies", 0) or 0)
+    result["truncated_replies"] = int(getattr(agent, "truncated_replies", 0) or 0)
     return result
 
 
