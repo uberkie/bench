@@ -21,6 +21,8 @@ def test_committed_bench_toml_has_the_documented_defaults():
     assert cfg.api_key == "local"
     assert cfg.model == "inkling-mini"
     assert cfg.timeout == 300
+    assert cfg.max_tokens == 4096
+    assert cfg.think is False
     assert cfg.seed == 1
     assert cfg.max_turns == 22
     assert cfg.decks == ["lightpaws"]
@@ -54,6 +56,34 @@ def test_validation_rejects_whitespace_and_unknown_decks(tmp_path: Path):
     deck.write_text('decks = ["burn"]\n', encoding="utf-8")
     with pytest.raises(ConfigError, match="unknown deck 'burn'"):
         load_config(deck)
+
+
+def test_max_tokens_and_think_are_validated(tmp_path: Path):
+    zero = tmp_path / "zero.toml"
+    zero.write_text("max_tokens = 0\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="max_tokens must be at least 1"):
+        load_config(zero)
+
+    negative = tmp_path / "negative.toml"
+    negative.write_text("max_tokens = -5\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="max_tokens must be at least 1"):
+        load_config(negative)
+
+    flag = tmp_path / "flag.toml"
+    flag.write_text("max_tokens = true\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="max_tokens must be an integer"):
+        load_config(flag)
+
+    word = tmp_path / "word.toml"
+    word.write_text('think = "false"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="think must be true or false"):
+        load_config(word)
+
+    omitted = tmp_path / "omit.toml"
+    omitted.write_text('player = "oracle"\n', encoding="utf-8")
+    cfg = load_config(omitted)
+    assert cfg.max_tokens == 4096
+    assert cfg.think is True
 
 
 def test_flags_are_rejected(capsys):

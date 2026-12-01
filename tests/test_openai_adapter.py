@@ -193,6 +193,8 @@ def test_timeout_comes_from_the_constructor():
     player = OpenAIPlayer(api_key="local", base_url="http://127.0.0.1:9/v1")
     assert player.timeout == 300
     assert player.model == "inkling-mini"
+    assert player.max_tokens == 4096
+    assert player.think is True
     player = OpenAIPlayer(api_key="local", base_url="http://127.0.0.1:9/v1", timeout=12.5, model="other")
     assert player.timeout == 12.5
     assert player.model == "other"

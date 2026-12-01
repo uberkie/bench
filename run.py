@@ -24,6 +24,8 @@ DEFAULTS = {
     "api_key": "local",
     "model": "inkling-mini",
     "timeout": 300,
+    "max_tokens": 4096,
+    "think": True,
     "seed": 1,
     "max_turns": 22,
     "decks": ["lightpaws"],
@@ -46,6 +48,8 @@ class Config:
     api_key: str
     model: str
     timeout: float
+    max_tokens: int
+    think: bool
     seed: int
     max_turns: int
     decks: list[str]
@@ -137,6 +141,10 @@ def validate(raw: dict, source: Path | str) -> Config:
     timeout = _as_number(data["timeout"], "timeout", source)
     if timeout <= 0:
         raise ConfigError(f"{source}: timeout must be greater than 0")
+    max_tokens = _as_int(data["max_tokens"], "max_tokens", source)
+    if max_tokens < 1:
+        raise ConfigError(f"{source}: max_tokens must be at least 1")
+    think = _as_bool(data["think"], "think", source)
     seed = _as_int(data["seed"], "seed", source)
     max_turns = _as_int(data["max_turns"], "max_turns", source)
     if max_turns < 1:
@@ -156,6 +164,8 @@ def validate(raw: dict, source: Path | str) -> Config:
         api_key=api_key,
         model=model,
         timeout=timeout,
+        max_tokens=max_tokens,
+        think=think,
         seed=seed,
         max_turns=max_turns,
         decks=decks,
@@ -211,6 +221,8 @@ def _player(cfg: Config):
         timeout=cfg.timeout,
         verbose=cfg.verbose,
         announce=True,
+        max_tokens=cfg.max_tokens,
+        think=cfg.think,
     )
 
 
@@ -236,6 +248,8 @@ def _print_config(cfg: Config) -> None:
     print(f"api_key = {cfg.api_key}", flush=True)
     print(f"model = {cfg.model}", flush=True)
     print(f"timeout = {cfg.timeout:g}", flush=True)
+    print(f"max_tokens = {cfg.max_tokens}", flush=True)
+    print(f"think = {str(cfg.think).lower()}", flush=True)
     print(f"seed = {cfg.seed}", flush=True)
     print(f"max_turns = {cfg.max_turns}", flush=True)
     print(f"decks = {decks}", flush=True)
