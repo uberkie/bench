@@ -17,6 +17,15 @@ model = "inkling-mini"
 # Seconds before one request is reported as timed out.
 timeout = 300
 
+# Tokens for one completion. A thinking model can spend a short budget on its
+# trace and return an empty answer, so the budget stays large.
+max_tokens = 4096
+
+# false adds reasoning_effort "none" on the OpenAI-compatible request, which is
+# how Ollama turns a thinking trace off. true leaves the model's own default.
+# Omitting this key is the same as true.
+think = false
+
 # One seed for every deck and for the Turing puzzle.
 seed = 1
 

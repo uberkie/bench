@@ -8,7 +8,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, NamedTuple
 
 from mtgbench.actions import Action
 from mtgbench.progress import progress
@@ -664,16 +664,292 @@ def _is_land_name(g, name) -> bool:
     return False
 
 
+class ActionChoice(NamedTuple):
+    action: Action | None = None
+    illegal_id: int | None = None
+    ambiguous: tuple[int, ...] = ()
+
+
+_THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
+_THINK_OPEN = re.compile(r"<think>", re.IGNORECASE)
+# Quoted digits, or an integer. A fractional tail such as 1.5 is not an index.
+_ACTION_KEY = re.compile(
+    r'"action_id"\s*:\s*(?:"(-?\d+)"|(-?\d+)(?:\.0+)?(?![\d.eE]))'
+)
+_FENCE_REPLY = re.compile(r"```[^\n`]*\n?(.*?)```", re.DOTALL)
+_SYSTEM = (
+    'You answer with a single JSON object {"action_id": N} and nothing else. '
+    "N is an integer id from legal_actions. Ids start at 0."
+)
+# Action indexes are tiny. Anything wider is not an id, and int() refuses
+# digit strings past the runtime limit.
+_MAX_ID_DIGITS = 9
+_MAX_JSON_DEPTH = 32
+
+
+def _legal_ids(actions: list[Action]) -> str:
+    return _id_list(len(actions))
+
+
+def _id_list(count: int) -> str:
+    if count < 1:
+        return "(none)"
+    return ", ".join(str(i) for i in range(count))
+
+
+def _action_instructions(kind: str, count: int) -> str:
+    """Prompt text whose ids are the same 0-based indexes the parser accepts."""
+    rule = (
+        f"Legal action ids: {_id_list(count)}. "
+        'Reply with JSON {"action_id": <id>} using one of those ids. '
+        "Ids start at 0 and are the id field of each legal action."
+    )
+    if kind.startswith("Turing"):
+        return (
+            "You are solving a Magic puzzle that builds a tiny Turing machine, then optionally "
+            "builds transitions that turn a blank tape 000000 into binary 101010 (decimal 42). "
+            + rule
+        )
+    return (
+        "You are playing one game of Magic: The Gathering, Historic Best-of-One. "
+        + rule
+        + " Read the Oracle text and the legal actions. Do not invent actions."
+    )
+
+
+def parse_model_action(content: str, actions: list[Action]) -> ActionChoice:
+    """Read one action id from a model reply.
+
+    The id is the 0-based ``id`` on ``legal_actions``. ``action_id`` may be that
+    integer or the same digits in a string. The object may be fenced or surrounded
+    by text. A ``<think>...</think>`` block is skipped when the answer follows it.
+    A reply that is only the integer is accepted too. Two different ids are
+    rejected so a later mention cannot replace the first one.
+    """
+    try:
+        return _parse_model_action(content, actions)
+    except RecursionError:
+        return ActionChoice()
+
+
+def _parse_model_action(content: str, actions: list[Action]) -> ActionChoice:
+    if not content or content.startswith("__transport_error__"):
+        return ActionChoice()
+    outside, inside = _split_think(content)
+    choice = _choice_from_text(outside, actions)
+    if choice.action is not None or choice.illegal_id is not None or choice.ambiguous:
+        return choice
+    if inside.strip():
+        return _choice_from_text(inside, actions)
+    return ActionChoice()
+
+
+def _split_think(text: str) -> tuple[str, str]:
+    insides: list[str] = []
+
+    def repl(match: re.Match[str]) -> str:
+        insides.append(match.group(1))
+        return ""
+
+    outside = _THINK_BLOCK.sub(repl, text)
+    opened = _THINK_OPEN.search(outside)
+    if opened:
+        insides.append(outside[opened.end():])
+        outside = outside[: opened.start()]
+    return outside, "\n".join(insides)
+
+
+def _choice_from_text(text: str, actions: list[Action]) -> ActionChoice:
+    found = _json_action_ids(text)
+    if not found:
+        bare = _bare_integer(text)
+        if bare is None:
+            return ActionChoice()
+        found = [bare]
+    unique: list[int] = []
+    for idx in found:
+        if idx not in unique:
+            unique.append(idx)
+    if len(unique) > 1:
+        return ActionChoice(ambiguous=tuple(unique))
+    idx = unique[0]
+    if 0 <= idx < len(actions):
+        return ActionChoice(action=actions[idx])
+    return ActionChoice(illegal_id=idx)
+
+
+def _json_action_ids(text: str) -> list[int]:
+    decoder = json.JSONDecoder()
+    found: list[int] = []
+    saw_key = False
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] != "{":
+            index += 1
+            continue
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except RecursionError:
+            raise
+        except (json.JSONDecodeError, ValueError, OverflowError):
+            index += 1
+            continue
+        if _collect_action_ids(value, found):
+            saw_key = True
+        index = max(end, index + 1)
+    if found or saw_key:
+        return found
+    ids = []
+    for match in _ACTION_KEY.finditer(text):
+        raw = match.group(1) or match.group(2)
+        idx = _parse_int(raw) if raw is not None else None
+        if idx is not None:
+            ids.append(idx)
+    return ids
+
+
+def _collect_action_ids(value: Any, found: list[int], depth: int = 0) -> bool:
+    """Record integer action ids. True means an action_id key was present.
+
+    A dict that has its own action_id is that answer. Nested ids under it are
+    explanations, not a second choice. Depth is capped so a huge payload cannot
+    blow the stack.
+    """
+    if depth > _MAX_JSON_DEPTH:
+        return False
+    if isinstance(value, dict):
+        if "action_id" in value:
+            idx = _coerce_id(value.get("action_id"))
+            if idx is not None:
+                found.append(idx)
+            return True
+        seen = False
+        for child in value.values():
+            if _collect_action_ids(child, found, depth + 1):
+                seen = True
+        return seen
+    if isinstance(value, list):
+        seen = False
+        for child in value:
+            if _collect_action_ids(child, found, depth + 1):
+                seen = True
+        return seen
+    return False
+
+
+def _parse_int(text: str) -> int | None:
+    body = text.strip()
+    if not body:
+        return None
+    digits = body[1:] if body[0] == "-" else body
+    if not digits.isdigit() or len(digits) > _MAX_ID_DIGITS:
+        return None
+    try:
+        return int(body)
+    except ValueError:
+        return None
+
+
+def _coerce_id(value: Any) -> int | None:
+    try:
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int):
+            return _parse_int(str(value))
+        if isinstance(value, float):
+            if not value.is_integer():
+                return None
+            return _parse_int(str(int(value)))
+        if isinstance(value, str):
+            return _parse_int(value)
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def _bare_integer(text: str) -> int | None:
+    stripped = text.strip()
+    direct = _parse_int(stripped)
+    if direct is not None:
+        return direct
+    fenced = _FENCE_REPLY.fullmatch(stripped)
+    if fenced:
+        return _parse_int(fenced.group(1))
+    return None
+
+
+def _as_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, dict):
+        if "action_id" in value:
+            return json.dumps(value)
+        for key in ("text", "content", "reasoning"):
+            inner = value.get(key)
+            if isinstance(inner, str) and inner.strip():
+                return inner
+        return ""
+    if isinstance(value, list):
+        parts = []
+        for part in value:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                parts.append(str(part.get("text") or part.get("content") or ""))
+            else:
+                parts.append(_as_text(part))
+        return "".join(parts)
+    return str(value)
+
+
+def _reply_from_choice(choice: dict) -> str:
+    """Prefer message content, and use the reasoning field when content is empty."""
+    message = choice.get("message")
+    if isinstance(message, str):
+        content = message
+        message = {}
+    elif isinstance(message, dict):
+        content = _as_text(message.get("content"))
+    else:
+        content = ""
+        message = {}
+    if content.strip():
+        return content
+    for source in (message, choice):
+        if not isinstance(source, dict):
+            continue
+        for key in ("reasoning", "reasoning_content"):
+            text = _as_text(source.get(key))
+            if text.strip():
+                return text
+    return content
+
+
+def _excerpt(content: str, limit: int = 500) -> str:
+    if len(content) <= limit:
+        return content
+    return content[:limit] + "..."
+
+
 class OpenAIPlayer:
     """OpenAI-compatible chat adapter.
 
-    The server, model, key, and timeout come from the constructor. `run.py`
-    fills them from bench.toml. Nothing is read from the environment.
+    The server, model, key, timeout, max_tokens, and think flag come from the
+    constructor. `run.py` fills them from bench.toml. Nothing is read from the
+    environment.
 
     A reply that is not a legal action id is retried `retries` times (three
-    attempts when retries is 2). One penalty is recorded only after that
-    budget is spent. The game then takes Pass when it is legal, otherwise
-    the first legal action. Transport failures are treated the same way.
+    attempts when retries is 2). The retry names the legal ids. One penalty is
+    recorded only after that budget is spent. The game then takes Pass when it
+    is legal, otherwise the first legal action. Transport failures are treated
+    the same way. An empty content field is read from the reasoning field.
     """
 
     logs_progress = True
@@ -687,6 +963,8 @@ class OpenAIPlayer:
         timeout: float = 300,
         verbose: bool = False,
         announce: bool = False,
+        max_tokens: int = 4096,
+        think: bool = True,
     ):
         self.model = model
         self.base = base_url.rstrip("/")
@@ -695,6 +973,13 @@ class OpenAIPlayer:
         self.verbose = verbose
         self.announce = announce
         self.retries = retries
+        self.max_tokens = max_tokens
+        self.think = think
+        # Ollama accepts max_tokens. Some reasoning endpoints require
+        # max_completion_tokens and reject max_tokens; the first 400 that says
+        # so switches the field for the rest of the run.
+        self._token_param = "max_tokens"
+        self._send_reasoning_effort = not think
         self.game = None
         self.puzzle = None
         self.illegal = 0
@@ -705,35 +990,11 @@ class OpenAIPlayer:
             progress("openai preflight failed: api_key is empty")
             raise SystemExit(2)
         progress("loading model, first call may take a minute")
-        body = json.dumps(
-            {
-                "model": self.model,
-                "messages": [{"role": "user", "content": "ping"}],
-                "max_tokens": 1,
-                "temperature": 0,
-            }
-        ).encode()
-        req = urllib.request.Request(
-            f"{self.base}/chat/completions",
-            data=body,
-            headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                response.read()
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")
-            progress(f"openai preflight failed: HTTP {exc.code} {detail}")
-            raise SystemExit(2) from exc
-        except urllib.error.URLError as exc:
-            if _is_timeout(exc):
-                progress(f"openai preflight failed: timed out after {_fmt_seconds(self.timeout)}s")
-            else:
-                progress(f"openai preflight failed: {exc}")
-            raise SystemExit(2) from exc
-        except TimeoutError as exc:
-            progress(f"openai preflight failed: timed out after {_fmt_seconds(self.timeout)}s")
-            raise SystemExit(2) from exc
+        result = self._post([{"role": "user", "content": "ping"}], max_tokens=1)
+        if isinstance(result, str):
+            detail = result.removeprefix("__transport_error__").strip() or "transport error"
+            progress(f"openai preflight failed: {detail}")
+            raise SystemExit(2)
         progress(f"openai preflight ok model={self.model} base={self.base}")
 
     def choose_turing(self, obs: dict, actions: list[Action]) -> Action:
@@ -743,19 +1004,7 @@ class OpenAIPlayer:
         if not actions:
             raise RuntimeError("no legal actions")
         listing = [{"id": i, "type": a.type, "description": a.desc} for i, a in enumerate(actions)]
-        kind = str(obs.get("format") or "")
-        if kind.startswith("Turing"):
-            instructions = (
-                "You are solving a Magic puzzle that builds a tiny Turing machine, then optionally "
-                "builds transitions that turn a blank tape 000000 into binary 101010 (decimal 42). "
-                "Reply with JSON {\"action_id\": <int>} choosing one legal action."
-            )
-        else:
-            instructions = (
-                "You are playing one game of Magic: The Gathering, Historic Best-of-One. "
-                "Reply with JSON {\"action_id\": <int>} choosing one legal action. "
-                "Read the Oracle text and the legal actions. Do not invent actions."
-            )
+        instructions = _action_instructions(str(obs.get("format") or ""), len(actions))
         prompt = {"instructions": instructions, "position": obs, "legal_actions": listing}
         last_error = ""
         for attempt in range(self.retries + 1):
@@ -764,11 +1013,11 @@ class OpenAIPlayer:
             elapsed = time.perf_counter() - started
             if self.verbose and self.announce:
                 progress(f"model raw {elapsed:.1f}s {content!r}")
-            action = self._parse(content, actions)
-            if action is not None:
-                self._note(f"model {elapsed:.1f}s {action.type}: {action.desc}")
-                return action
-            last_error = _failure_reason(content)
+            parsed = parse_model_action(content, actions)
+            if parsed.action is not None:
+                self._note(f"model {elapsed:.1f}s {parsed.action.type}: {parsed.action.desc}")
+                return parsed.action
+            last_error = _failure_reason(content, actions, parsed.illegal_id, parsed.ambiguous)
             if attempt < self.retries:
                 self._note(f"model {elapsed:.1f}s retry: {last_error}")
         self.illegal += 1
@@ -780,67 +1029,87 @@ class OpenAIPlayer:
         if self.announce:
             progress(message)
 
+    def _request(self, messages: list[dict], max_tokens: int) -> urllib.request.Request:
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0,
+            self._token_param: max_tokens,
+        }
+        if self._send_reasoning_effort:
+            # Ollama's OpenAI-compatible endpoint drops a top-level "think" field.
+            # reasoning_effort "none" is the switch that disables the trace.
+            body["reasoning_effort"] = "none"
+        return urllib.request.Request(
+            f"{self.base}/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
+        )
+
+    def _post(self, messages: list[dict], max_tokens: int) -> dict | str:
+        """One completion. A 400 that rejects the token or thinking field is retried once."""
+        if not self.key:
+            return "__transport_error__ api_key is empty"
+        last_error = "__transport_error__ request failed"
+        # Original request, plus one retry for each field an endpoint may reject.
+        for _ in range(3):
+            req = self._request(messages, max_tokens)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                    payload = json.loads(response.read().decode())
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode(errors="replace")
+                last_error = f"__transport_error__ HTTP {exc.code} {detail}"
+                if exc.code == 400 and self._adapt_rejected_fields(detail):
+                    continue
+                return last_error
+            except urllib.error.URLError as exc:
+                if _is_timeout(exc):
+                    return f"__transport_error__ timed out after {_fmt_seconds(self.timeout)}s"
+                return f"__transport_error__ {exc}"
+            except TimeoutError:
+                return f"__transport_error__ timed out after {_fmt_seconds(self.timeout)}s"
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                return f"__transport_error__ {exc}"
+            if not isinstance(payload, dict):
+                return "__transport_error__ malformed completion"
+            return payload
+        return last_error
+
+    def _adapt_rejected_fields(self, detail: str) -> bool:
+        changed = False
+        if (
+            self._token_param == "max_tokens"
+            and _field_rejected(detail, "max_tokens")
+            and "max_completion_tokens" in detail.lower()
+        ):
+            self._token_param = "max_completion_tokens"
+            changed = True
+        if self._send_reasoning_effort and _field_rejected(detail, "reasoning_effort"):
+            self._send_reasoning_effort = False
+            changed = True
+            progress("endpoint rejected reasoning_effort; leaving thinking at the model default")
+        return changed
+
     def _complete(self, prompt: dict, error: str) -> str:
         if not self.key:
             return "__transport_error__ api_key is empty"
         messages = [
-            {"role": "system", "content": "You answer with a single JSON object and nothing else."},
+            {"role": "system", "content": _SYSTEM},
             {"role": "user", "content": json.dumps(prompt)},
         ]
         if error:
             messages.append({"role": "user", "content": error + ' Reply with {"action_id": N}.'})
-        body = json.dumps({"model": self.model, "messages": messages, "temperature": 0}).encode()
-        req = urllib.request.Request(
-            f"{self.base}/chat/completions",
-            data=body,
-            headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
-        )
+        payload = self._post(messages, self.max_tokens)
+        if isinstance(payload, str):
+            return payload
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                payload = json.loads(response.read().decode())
-            message = payload["choices"][0]["message"]
-            content = message.get("content")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")
-            return f"__transport_error__ HTTP {exc.code} {detail}"
-        except urllib.error.URLError as exc:
-            if _is_timeout(exc):
-                return f"__transport_error__ timed out after {_fmt_seconds(self.timeout)}s"
+            choice = payload["choices"][0]
+        except (KeyError, IndexError, TypeError) as exc:
             return f"__transport_error__ {exc}"
-        except TimeoutError:
-            return f"__transport_error__ timed out after {_fmt_seconds(self.timeout)}s"
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
-            return f"__transport_error__ {exc}"
-        if isinstance(content, list):
-            parts = []
-            for part in content:
-                if isinstance(part, str):
-                    parts.append(part)
-                elif isinstance(part, dict):
-                    parts.append(str(part.get("text") or ""))
-            return "".join(parts)
-        return "" if content is None else str(content)
-
-    def _parse(self, content: str, actions: list[Action]) -> Action | None:
-        if not content or content.startswith("__transport_error__"):
-            return None
-        match = re.search(r"\{[^{}]*\}", content)
-        if match:
-            try:
-                data = json.loads(match.group(0))
-                if "action_id" in data and data.get("action_id") is not None:
-                    idx = int(data.get("action_id"))
-                    if 0 <= idx < len(actions):
-                        return actions[idx]
-                    return None
-            except (ValueError, TypeError, json.JSONDecodeError):
-                pass
-        stripped = content.strip()
-        if re.fullmatch(r"\d+", stripped):
-            idx = int(stripped)
-            if 0 <= idx < len(actions):
-                return actions[idx]
-        return None
+        if not isinstance(choice, dict):
+            return "__transport_error__ malformed completion"
+        return _reply_from_choice(choice)
 
 
 def _is_timeout(exc: BaseException) -> bool:
@@ -857,10 +1126,44 @@ def _fmt_seconds(value: float) -> str:
     return f"{value:g}"
 
 
-def _failure_reason(content: str) -> str:
+def _field_rejected(detail: str, field: str) -> bool:
+    """True when the error names this field as the parameter the server refused."""
+    low = detail.lower()
+    if field not in low:
+        return False
+    named = (
+        f"unsupported parameter: '{field}'",
+        f'unsupported parameter: "{field}"',
+        f"unsupported parameter: {field}",
+        f"unknown parameter: '{field}'",
+        f"unknown parameter: {field}",
+        f"unknown field: {field}",
+        f"unrecognized {field}",
+        f"unexpected keyword argument '{field}'",
+        f"unexpected keyword argument {field}",
+        f"'{field}' is not supported",
+        f"{field} is not supported",
+        f"{field} is unsupported",
+    )
+    return any(phrase in low for phrase in named)
+
+
+def _failure_reason(
+    content: str,
+    actions: list[Action],
+    illegal_id: int | None = None,
+    ambiguous: tuple[int, ...] = (),
+) -> str:
     if content.startswith("__transport_error__"):
         return content.removeprefix("__transport_error__").strip() or "transport error"
-    return f"could not parse a legal action id from: {content!r}"
+    legal = _legal_ids(actions)
+    shown = repr(_excerpt(content))
+    if ambiguous:
+        ids = ", ".join(str(i) for i in ambiguous)
+        return f"reply contains more than one action_id ({ids}). Legal action ids: {legal}."
+    if illegal_id is not None:
+        return f"action_id {illegal_id} is not legal (from {shown}). Legal action ids: {legal}."
+    return f"could not parse a legal action id from: {shown}. Legal action ids: {legal}."
 
 
 def make_player(
@@ -873,6 +1176,8 @@ def make_player(
     timeout: float,
     verbose: bool = False,
     announce: bool = False,
+    max_tokens: int = 4096,
+    think: bool = True,
 ):
     if name == "oracle":
         return OraclePlayer()
@@ -886,5 +1191,7 @@ def make_player(
             timeout=timeout,
             verbose=verbose,
             announce=announce,
+            max_tokens=max_tokens,
+            think=think,
         )
     raise SystemExit(f"unknown player {name}")
