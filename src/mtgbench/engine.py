@@ -361,6 +361,12 @@ class Game:
 
     # --------------------------------------------------------------------- mana
     def empty_pools(self) -> None:
+        """CR 500.4: unused mana empties as a step or phase ends.
+
+        The pool is cleared when the next step begins, not when priority
+        passes and not when a mana ability resolves. A spell cast later in
+        the same step can still spend what was floated.
+        """
         self.pool = [Counter(), Counter()]
         self.restricted = [[], []]
 
@@ -468,13 +474,19 @@ class Game:
                         kind="cataracts",
                     )
                 )
-        # Explicit tap modes so a model can float mana. Auto-pay also exists.
+        # Explicit tap modes so a model can float mana. Auto-pay also exists,
+        # and these actions are listed after spells so they are not the first ids.
         for obj in self.battlefield(player):
             for i, mode in enumerate(self._source_modes(obj)):
+                symbol = _mana_symbols(mode["produces"])
                 actions.append(
                     act(
                         "mana",
-                        f"Float mana: {mode['desc']} ({obj.uid})",
+                        (
+                            f"Float {symbol} by tapping {obj.name}, object {obj.uid}. "
+                            "Optional: a spell pays its cost from untapped lands and mana already "
+                            "in your pool. Unused mana empties at the end of this step."
+                        ),
                         uid=obj.uid,
                         mode=i,
                         kind="tap",
@@ -725,7 +737,8 @@ class Game:
             for u in list(self.hand[player]):
                 if self.O(u).land:
                     actions.append(act("play_land", f"Play {self.O(u).name}", uid=u, name=self.O(u).name))
-        # de-duplicate identical actions
+        # de-duplicate identical actions, then list spells before optional
+        # mana floats and pass. Ids follow this order. The action set is unchanged.
         uniq = []
         seen = set()
         for a in actions:
@@ -734,7 +747,51 @@ class Game:
                 continue
             seen.add(key)
             uniq.append(a)
-        return uniq
+        return self._present_actions(uniq)
+
+    def _present_actions(self, actions: list[Action]) -> list[Action]:
+        """List the same legal actions with spells before floats and pass last.
+
+        Relative order inside a rank is preserved, so a search that takes the
+        first action of a given name still finds the same one.
+        """
+        ranked = sorted(enumerate(actions), key=lambda pair: (self._action_rank(pair[1]), pair[0]))
+        return [action for _, action in ranked]
+
+    def _action_rank(self, action: Action) -> tuple:
+        if action.type == "pass":
+            return (6, 0)
+        if action.type == "mana" and action.get("kind") == "tap":
+            return (5, 0)
+        if action.type == "mana":
+            return (4, 0)
+        if action.type == "activate":
+            return (3, 0)
+        if action.type == "play_land":
+            return (2, 0)
+        if action.type != "cast":
+            return (2, 1)
+        if self._targets_opponent(action, self.priority):
+            return (1, 0)
+        card = _card_or_none(action.get("name"))
+        if card is not None and "Creature" in card.types:
+            return (0, 0)
+        if card is not None and "Aura" in card.subtypes:
+            return (0, 2)
+        return (0, 1)
+
+    def _targets_opponent(self, action: Action, player: int) -> bool:
+        target = action.get("target")
+        if isinstance(target, tuple) and target and target[0] == "player":
+            return target[1] != player
+        if isinstance(target, int) and target in self.objs and self.on_bf(target):
+            return self.O(target).controller != player
+        return False
+
+    def _object_label(self, uid: int, player: int) -> str:
+        obj = self.O(uid)
+        side = "your" if obj.controller == player else "opponent's"
+        return f"{side} {obj.name}, object {obj.uid}"
 
     def _mulligan_actions(self) -> list[Action]:
         p = self.mulligan_seat
@@ -1465,16 +1522,17 @@ class Game:
             self._spell_targets(actions, player, obj, card, x, reduction, card.cost, alt=None)
 
     def _aura_targets(self, player, card: CardDef) -> list[Obj]:
-        out = []
+        yours = []
+        opponents = []
         for obj in self.battlefield():
             if card.name == "Cartouche of Solidarity" or card.name == "Raffine's Guidance":
                 if obj.controller == player and self.is_creature(obj):
-                    out.append(obj)
+                    yours.append(obj)
                 continue
-            if self.is_creature(obj) or ("Creature" in obj.types and obj.name == "Heliod, Sun-Crowned" and self.is_creature(obj)):
-                if self.is_creature(obj):
-                    out.append(obj)
-        return out
+            if self.is_creature(obj):
+                (yours if obj.controller == player else opponents).append(obj)
+        # Your creatures first. Opponent creatures stay legal, but they are not id 0.
+        return yours + opponents
 
     def _aura_or_spell_actions(self, actions, player, obj, card, x, reduction, from_gy, exile):
         if "Aura" in card.subtypes:
@@ -1482,7 +1540,7 @@ class Game:
                 actions.append(
                     act(
                         "cast",
-                        f"Cast {card.name} enchanting {tgt.name} ({tgt.uid})",
+                        f"Cast {card.name} enchanting {self._object_label(tgt.uid, player)}",
                         uid=obj.uid,
                         name=card.name,
                         x=x,
@@ -1509,7 +1567,7 @@ class Game:
                 actions.append(
                     act(
                         "cast",
-                        self._cast_desc(name, x, mode, None),
+                            self._cast_desc(name, x, mode, None, player),
                         uid=obj.uid,
                         name=name,
                         x=x,
@@ -1526,7 +1584,7 @@ class Game:
                     actions.append(
                         act(
                             "cast",
-                            self._cast_desc(name, x, mode, tgt),
+                            self._cast_desc(name, x, mode, tgt, player),
                             uid=obj.uid,
                             name=name,
                             x=x,
@@ -1539,7 +1597,7 @@ class Game:
                         )
                     )
 
-    def _cast_desc(self, name, x, mode, target) -> str:
+    def _cast_desc(self, name, x, mode, target, player: int) -> str:
         extra = ""
         if x:
             extra += f" with X={x}"
@@ -1547,11 +1605,12 @@ class Game:
             extra += f" mode {mode}"
         if target is not None:
             if isinstance(target, tuple) and target and target[0] == "player":
-                extra += f" targeting player {target[1]}"
+                who = "you" if target[1] == player else "opponent"
+                extra += f" targeting {who}"
             elif isinstance(target, tuple) and target and target[0] == "stack":
                 extra += f" targeting stack item {target[1]}"
             elif isinstance(target, int) and target in self.objs:
-                extra += f" targeting {self.O(target).name} ({target})"
+                extra += f" targeting {self._object_label(target, player)}"
             else:
                 extra += f" targeting {target}"
         return f"Cast {name}{extra}"
@@ -1917,17 +1976,18 @@ class Game:
         if sorcery:
             for u in self.graveyard[player]:
                 if self.O(u).name == "Gryff's Boon" and self.can_pay(player, "{3}{W}"):
-                    for c in self.battlefield():
-                        if self.is_creature(c):
-                            actions.append(
-                                act(
-                                    "activate",
-                                    f"Return Gryff's Boon onto {c.name}",
-                                    source=u,
-                                    ability="gryff",
-                                    target=c.uid,
-                                )
+                    creatures = [c for c in self.battlefield() if self.is_creature(c)]
+                    creatures.sort(key=lambda c: (c.controller != player, c.uid))
+                    for c in creatures:
+                        actions.append(
+                            act(
+                                "activate",
+                                f"Return Gryff's Boon enchanting {self._object_label(c.uid, player)}",
+                                source=u,
+                                ability="gryff",
+                                target=c.uid,
                             )
+                        )
             for u in self.hand[player]:
                 if self.O(u).name == "Reinforced Ronin" and self.can_pay(player, "{1}{R}"):
                     actions.append(act("activate", "Channel Reinforced Ronin", source=u, ability="channel_ronin"))
@@ -2610,7 +2670,6 @@ class Game:
             if self.has_kw(obj, "Defender"):
                 continue
             cand.append(obj)
-        actions = [act("attack", "Attack with nothing", attackers=())]
         uids = [o.uid for o in cand]
         subsets: list[tuple[int, ...]] = []
         if len(uids) <= 5:
@@ -2619,9 +2678,14 @@ class Game:
         else:
             subsets.append(tuple(uids))
             subsets.extend((u,) for u in uids)
+        # Largest attacks first, and keep the original order within a size so a
+        # tie still picks the same subset. "Attack with nothing" is last, not id 0.
+        subsets.sort(key=len, reverse=True)
+        actions = []
         for subset in subsets:
             names = ", ".join(self.O(u).name for u in subset)
             actions.append(act("attack", f"Attack with {names}", attackers=tuple(subset)))
+        actions.append(act("attack", "Attack with nothing", attackers=()))
         return actions
 
     def _declare_attack(self, attackers: tuple) -> None:
@@ -2912,6 +2976,21 @@ class Game:
         obj.sick = False
         self.hand[player].append(obj.uid)
         return obj
+
+
+def _card_or_none(name: str | None) -> CardDef | None:
+    if not name or name not in CARDS:
+        return None
+    return CARDS[name]
+
+
+def _mana_symbols(produces: dict) -> str:
+    parts = []
+    for color in COLORS:
+        n = int(produces.get(color, 0) or 0)
+        if n > 0:
+            parts.append(("{" + color + "}") * n)
+    return "".join(parts) or "{C}"
 
 
 def needs_pair_unpaid(pair, needs: Counter) -> bool:

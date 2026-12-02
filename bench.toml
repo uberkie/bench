@@ -43,3 +43,6 @@ out_dir = "results"
 
 # Print each raw model reply on stderr.
 verbose = false
+
+# Write results/<deck>.trace.jsonl for every model decision. true is the default.
+trace = true

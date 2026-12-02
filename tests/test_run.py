@@ -29,6 +29,7 @@ def test_committed_bench_toml_has_the_documented_defaults():
     assert cfg.run_turing is True
     assert cfg.out_dir == "results"
     assert cfg.verbose is False
+    assert cfg.trace is True
 
 
 def test_tiny_parser_matches_the_stdlib_on_the_committed_file():
@@ -84,6 +85,12 @@ def test_max_tokens_and_think_are_validated(tmp_path: Path):
     cfg = load_config(omitted)
     assert cfg.max_tokens == 4096
     assert cfg.think is True
+    assert cfg.trace is True
+
+    word = tmp_path / "trace.toml"
+    word.write_text('trace = "true"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="trace must be true or false"):
+        load_config(word)
 
 
 def test_flags_are_rejected(capsys):
@@ -124,8 +131,19 @@ def test_oracle_run_prints_config_progress_and_a_summary(tmp_path: Path, capsys)
     assert "turn 0 life " in captured.err
     assert "call " in captured.err
     assert "turing step 1 phase=" in captured.err
+    assert "trace = true" in captured.out
+    assert "fallbacks=0" in captured.out
+    assert "penalties=0" in captured.out
     game = json.loads((out / "lightpaws.json").read_text(encoding="utf-8"))
     puzzle = json.loads((out / "turing.json").read_text(encoding="utf-8"))
     assert game["deck"] == "lightpaws"
     assert puzzle["forty_two"] is True
     assert puzzle["total"] == 147
+    traced = (out / "lightpaws.trace.jsonl").read_text(encoding="utf-8").splitlines()
+    assert traced
+    first = json.loads(traced[0])
+    for key in ("turn", "phase", "hand", "battlefield", "mana_pool", "life", "legal_actions", "chosen", "parsed_id", "fallback", "penalty", "retry"):
+        assert key in first
+    assert first["fallback"] is False
+    assert first["legal_actions"][0]["id"] == 0
+    assert json.loads((out / "turing.trace.jsonl").read_text(encoding="utf-8").splitlines()[0])["chosen"]

@@ -528,34 +528,78 @@ class TuringPuzzle:
         return visible
 
 
-def play_turing(agent, seed: int = 1, limit: int = 80, announce: bool = False) -> dict[str, Any]:
+def play_turing(
+    agent,
+    seed: int = 1,
+    limit: int = 80,
+    announce: bool = False,
+    trace_path: str | None = None,
+) -> dict[str, Any]:
     puzzle = TuringPuzzle(seed)
     agent.puzzle = puzzle
     steps = 0
-    while not puzzle.done and steps < limit:
-        actions = puzzle.legal_actions()
-        if not actions:
-            break
-        started = time.perf_counter()
-        choice = agent.choose_turing(puzzle.observation(), actions) if hasattr(agent, "choose_turing") else agent.choose(puzzle.observation(), actions)
-        elapsed = time.perf_counter() - started
-        if not any(choice.type == a.type and choice.fields == a.fields for a in actions):
+    from mtgbench.runner import _player_stat_delta, _player_stats, open_trace
+
+    stats_before = _player_stats(agent)
+    illegal_before = int(getattr(agent, "illegal", 0) or 0)
+    trace = open_trace(trace_path) if trace_path is not None else None
+    try:
+        while not puzzle.done and steps < limit:
+            actions = puzzle.legal_actions()
+            if not actions:
+                break
+            started = time.perf_counter()
+            choice = agent.choose_turing(puzzle.observation(), actions) if hasattr(agent, "choose_turing") else agent.choose(puzzle.observation(), actions)
+            elapsed = time.perf_counter() - started
+            if not any(choice.type == a.type and choice.fields == a.fields for a in actions):
+                if announce:
+                    progress(f"turing step {steps + 1} phase={puzzle.phase} {elapsed:.1f}s penalty: illegal action")
+                break
             if announce:
-                progress(f"turing step {steps + 1} phase={puzzle.phase} {elapsed:.1f}s penalty: illegal action")
-            break
-        if announce:
-            progress(f"turing step {steps + 1} phase={puzzle.phase} {elapsed:.1f}s {choice.type}: {choice.desc}")
-        puzzle.apply(choice)
-        steps += 1
-    if not puzzle.done and puzzle.phase == "forty":
-        puzzle.apply(act("skip_forty_two", "Skip the optional 42 challenge"))
+                progress(f"turing step {steps + 1} phase={puzzle.phase} {elapsed:.1f}s {choice.type}: {choice.desc}")
+            if trace is not None:
+                obs = puzzle.observation()
+                detail = getattr(agent, "last_decision", None) or {}
+                listing = [{"id": i, "type": a.type, "description": a.desc} for i, a in enumerate(actions)]
+                chosen_id = next((i for i, action in enumerate(actions) if action.type == choice.type and action.fields == choice.fields), None)
+                trace.write(
+                    {
+                        "turn": steps + 1,
+                        "phase": puzzle.phase,
+                        "life": None,
+                        "mana_pool": None,
+                        "hand": obs.get("hand"),
+                        "battlefield": obs.get("board"),
+                        "prompt": detail.get("prompt"),
+                        "legal_actions": detail.get("legal_actions") or listing,
+                        "raw_content": detail.get("raw_content"),
+                        "raw_reasoning": detail.get("raw_reasoning"),
+                        "parsed_id": detail.get("parsed_id", chosen_id),
+                        "retry": bool(detail.get("retry")),
+                        "penalty": bool(detail.get("penalty")),
+                        "fallback": bool(detail.get("fallback")),
+                        "empty_content": bool(detail.get("empty_content")),
+                        "truncated": bool(detail.get("truncated")),
+                        "attempts": detail.get("attempts") or [],
+                        "chosen_id": chosen_id,
+                        "chosen": detail.get("chosen") or {"id": chosen_id, "type": choice.type, "description": choice.desc},
+                    }
+                )
+            puzzle.apply(choice)
+            steps += 1
+        if not puzzle.done and puzzle.phase == "forty":
+            puzzle.apply(act("skip_forty_two", "Skip the optional 42 challenge"))
+    finally:
+        if trace is not None:
+            trace.close()
     result = puzzle.score()
     result["seed"] = seed
     result["steps_taken"] = steps
-    illegal = getattr(agent, "illegal", 0) or 0
+    illegal = int(getattr(agent, "illegal", 0) or 0) - illegal_before
     result["illegal_penalties"] = illegal
     result["illegal_points"] = -5 * illegal
     result["total"] += result["illegal_points"]
+    result.update(_player_stat_delta(agent, stats_before))
     return result
 
 
