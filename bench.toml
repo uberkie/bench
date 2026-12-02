@@ -35,6 +35,19 @@ seed = 1
 # There is no switch that turns the gate off. start_level skips earlier levels
 # when you resume; it does not award their points again.
 # Each level's raw points are multiplied by 2^level in the weighted total.
+#
+# A deck's maximum is 150 (200 at levels 4 and 5). That is 50 for a win, plus up
+# to 100 from pace and a route. Pace is 50 when the win still has a quarter of
+# the clock left (turn 17 or earlier of 22) and scales down after that. Pressure
+# is 50 when the opponent is at 0 life or is decked. An engine credit is 50 for a
+# generic synergy (a repeated trigger, two different triggers, 4 or more +1/+1
+# counters, a recursion, two tokens, or two Auras on one creature), not for a
+# named combo. Pace, pressure, and the engine credit share the 100. A fast lethal
+# attack is a full score without the engine credit. A slower win needs it. The
+# named chain is recorded and is not the score. Level 1 puts that deck's plan in
+# the prompt. Levels 2 and up do not. Levels 4 and 5 add 25 for a legal deck and
+# 25 for any one engine in the pool; each pool has more than one. The Turing
+# puzzle stays 147.
 start_level = 1
 max_level = 5
 

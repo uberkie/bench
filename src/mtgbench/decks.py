@@ -1,4 +1,8 @@
-"""Historic Bo1 decklists. No sideboards. Each non-bot deck is built around one chain."""
+"""Historic Bo1 decklists. No sideboards.
+
+Each reference list contains more than one engine. The oracle plays the first.
+A deck built at level 4 or 5 scores its construction points for any one of them.
+"""
 
 from __future__ import annotations
 
@@ -149,6 +153,75 @@ CHAIN_STEPS: dict[str, tuple[str, ...]] = {
         "aura_damage",
     ),
 }
+
+# Each tuple is one complete engine. Any one of them is enough for the deck points.
+ENGINES: dict[str, tuple[tuple[str, ...], ...]] = {
+    "eldrazi": (
+        ("Glaring Fleshraker", "Writhing Chrysalis"),
+        ("Thought-Knot Seer", "Matter Reshaper", "It That Heralds the End"),
+    ),
+    "jelly": (
+        ("Hardened Scales", "Branching Evolution", "The Ozolith", "Wildwood Scourge", "Ochre Jelly"),
+        ("Llanowar Elves", "Ochre Jelly", "Wildwood Scourge"),
+    ),
+    "heliod": (
+        ("Heliod, Sun-Crowned", "Soul Warden", "Ajani's Pridemate"),
+        ("Luminarch Aspirant", "Inspiring Overseer", "Impassioned Orator", "Hallowed Priest"),
+    ),
+    "lightpaws": (
+        ("Light-Paws, Emperor's Voice", "All That Glitters", "Ethereal Armor"),
+        ("Kor Spiritdancer", "Sram, Senior Edificer", "Ethereal Armor", "All That Glitters"),
+    ),
+}
+
+# Shown at level 1 only. Later levels have to find a line from the cards.
+SCORING_TEXT = (
+    "Scoring pays for a win inside the turn limit, by any route. "
+    "Pace is 50 when the win comes with at least a quarter of the clock left "
+    "(turn 17 or earlier when the limit is 22) and scales down to 0 on the final turn. "
+    "Pressure is 50 when that win leaves the opponent at 0 life or less, or decks them. "
+    "An engine credit is 50 when the same triggered ability resolved twice, two different "
+    "triggered abilities resolved, four or more +1/+1 counters were put on your permanents, "
+    "a permanent entered from a death or the graveyard, you created two or more tokens, "
+    "or two or more Auras were attached to one creature. "
+    "Pace, pressure, and the engine credit are capped at 100 together. The win is another 50. "
+    "A lethal attack that is early enough is a full score without the engine credit. A later win needs it."
+)
+
+DECK_PLANS: dict[str, str] = {
+    "eldrazi": (
+        "Deck plan. Key cards: Glaring Fleshraker, Writhing Chrysalis, and the colorless creatures "
+        "(Thought-Knot Seer, Matter Reshaper, It That Heralds the End). "
+        "One line: cast colorless spells with Fleshraker out so it makes Spawn and deals damage, "
+        "sacrifice a Spawn for mana, and let that sacrifice put a counter on Chrysalis. "
+        "Another line: cast the large colorless creatures and attack. "
+        + SCORING_TEXT
+    ),
+    "jelly": (
+        "Deck plan. Key cards: Hardened Scales, Branching Evolution, The Ozolith, Wildwood Scourge, "
+        "Ochre Jelly, and Llanowar Elves. "
+        "One line: put counters on a non-Hydra while both enchantments replace that event, let Scourge grow, "
+        "move the counters through The Ozolith, and let Ochre Jelly die and split. "
+        "Another line: ramp with Llanowar Elves and attack with a large Jelly or Scourge. "
+        + SCORING_TEXT
+    ),
+    "heliod": (
+        "Deck plan. Key cards: Soul Warden, Heliod, Sun-Crowned, Ajani's Pridemate, "
+        "Luminarch Aspirant, Inspiring Overseer, Impassioned Orator, and Hallowed Priest. "
+        "One line: Soul Warden gains life when another creature enters, Heliod and Pridemate put counters, "
+        "then activate Heliod so a creature gains lifelink and attacks. "
+        "Another line: play the white creatures and attack. "
+        + SCORING_TEXT
+    ),
+    "lightpaws": (
+        "Deck plan. Key cards: Light-Paws, Emperor's Voice, Ethereal Armor, All That Glitters, "
+        "Kor Spiritdancer, and Sram, Senior Edificer. "
+        "One line: cast an Aura with Light-Paws out so it tutors a second Aura, then attack with both attached. "
+        "Another line: put Auras on Kor Spiritdancer or another creature and attack. "
+        + SCORING_TEXT
+    ),
+}
+
 
 CHAIN_TEXT: dict[str, tuple[str, ...]] = {
     "eldrazi": (

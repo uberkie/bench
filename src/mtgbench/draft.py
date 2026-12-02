@@ -1,9 +1,10 @@
 """Build a 60-card deck from a fixed pool, then the match plays that list.
 
 The pool is the reference deck plus cards from the other scored decks, so the
-legal list contains real Historic cards and also off-plan choices. The oracle
-adds the reference list. A first-action builder fills the deck from the front
-of the pool, which is the off-plan cards.
+legal list contains real Historic cards and also off-plan choices. The reference
+list itself holds more than one engine, and any one of them scores the
+construction points. The oracle adds the reference list. A first-action builder
+fills the deck from the front of the pool, which is the off-plan cards.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from collections import Counter
 
 from mtgbench.actions import Action, act
 from mtgbench.cards import get_card
-from mtgbench.decks import DECKS, POOL
+from mtgbench.decks import DECKS, ENGINES, POOL
 from mtgbench.engine import parse_cost
 from mtgbench.levels import DECK_PERFECT, LevelRules, rules_for
 
@@ -43,19 +44,7 @@ DECK_SIZE = 60
 # Below this the smoother cannot deal a seven and the match is not played.
 PLAYABLE = 20
 
-# One copy of each is enough for the chain to be possible. The reference lists have four.
-QUALITY: dict[str, tuple[str, ...]] = {
-    "lightpaws": ("Light-Paws, Emperor's Voice", "All That Glitters", "Ethereal Armor"),
-    "heliod": ("Heliod, Sun-Crowned", "Soul Warden", "Ajani's Pridemate"),
-    "jelly": (
-        "Hardened Scales",
-        "Branching Evolution",
-        "The Ozolith",
-        "Wildwood Scourge",
-        "Ochre Jelly",
-    ),
-    "eldrazi": ("Glaring Fleshraker", "Writhing Chrysalis"),
-}
+# One copy of every card in any one engine is enough. The reference lists have four.
 
 OFF_COLOR = {
     "lightpaws": "Mountain",
@@ -117,8 +106,14 @@ def colors_required(names: list[str]) -> set[str]:
     return needed
 
 
+def engines_present(deck_name: str, names: list[str]) -> list[int]:
+    """Indexes of the engines whose cards are all in the list."""
+    have = set(names)
+    return [index for index, cards in enumerate(ENGINES[deck_name]) if all(card in have for card in cards)]
+
+
 def grade_deck(deck_name: str, names: list[str]) -> dict:
-    """25 for a legal list and 25 for a list that contains the chain."""
+    """25 for a legal list and 25 for a list that contains any one engine."""
     counts = Counter(names)
     size_ok = len(names) == DECK_SIZE
     copies_ok = all(counts[name] <= 4 or name in BASICS for name in counts)
@@ -127,8 +122,8 @@ def grade_deck(deck_name: str, names: list[str]) -> dict:
     missing_colors = colors_required(names) - colors_produced(names)
     colors_ok = not missing_colors
     legal = size_ok and copies_ok and lands_ok and colors_ok
-    have = set(names)
-    quality = all(card in have for card in QUALITY[deck_name])
+    found = engines_present(deck_name, names)
+    quality = bool(found)
     points = (25 if legal else 0) + (25 if quality else 0)
     reasons = []
     if not size_ok:
@@ -140,10 +135,11 @@ def grade_deck(deck_name: str, names: list[str]) -> dict:
     if not colors_ok:
         reasons.append("missing " + "".join("{" + c + "}" for c in sorted(missing_colors)))
     if not quality:
-        reasons.append("missing a chain card")
+        reasons.append("missing an engine")
     return {
         "legal": legal,
         "quality": quality,
+        "engines": found,
         "points": points,
         "reasons": reasons,
         "lands": lands,
@@ -216,7 +212,8 @@ class DeckDraft:
                 f"Submit exactly {DECK_SIZE} cards. At most 4 of each nonbasic. "
                 f"Between {MIN_LANDS} and {MAX_LANDS} lands. "
                 "Every {{W}}, {{U}}, {{B}}, {{R}}, {{G}}, or {{C}} in a nonland cost needs a land that can produce it. "
-                "The deck has to contain the chain."
+                "A legal deck that contains one complete engine scores the construction points. "
+                "More than one engine is in the pool."
             ),
             "built": self.built_list(),
             "built_count": len(self.sequence),
@@ -236,6 +233,7 @@ class DeckDraft:
             "list": names,
             "legal": grade["legal"],
             "quality": grade["quality"],
+            "engines": grade["engines"],
             "points": grade["points"],
             "reasons": grade["reasons"],
             "playable": len(names) >= PLAYABLE,

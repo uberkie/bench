@@ -17,7 +17,16 @@ from typing import Any, Callable
 from mtgbench.actions import Action, act
 from mtgbench.cards import CARDS, CardDef, get_card, is_permanent_card
 from mtgbench.decks import CHAIN_STEPS, DECKS, OPPONENT_DECK, land_count
-from mtgbench.levels import FAULT_POINTS, rules_for
+from mtgbench.levels import (
+    ENGINE_POINTS,
+    FAULT_POINTS,
+    PRESSURE_POINTS,
+    ROUTE_CAP,
+    WIN_POINTS,
+    pace_full_by,
+    pace_points,
+    rules_for,
+)
 
 COLORS = ("W", "U", "B", "R", "G", "C")
 PHASES = (
@@ -36,8 +45,8 @@ PHASES = (
     "cleanup",
 )
 MAX_X = 8
+# Kept so older imports still resolve. The score no longer pays per chain step.
 STEP_POINTS = 25
-WIN_POINTS = 50
 ILLEGAL_POINTS = 5
 
 
@@ -162,6 +171,14 @@ class Game:
         self.transcript: list[dict] = []
         self.chain_at = 0
         self.steps_done: list[str] = []
+        # Generic route signals. They are not named combo steps.
+        self.trigger_counts = [Counter(), Counter()]
+        self.counters_gained = [0, 0]
+        self.tokens_created = [0, 0]
+        self.recursions = [0, 0]
+        self.aura_synergy = [False, False]
+        self.damage_dealt = [0, 0]
+        self.life_gained_total = [0, 0]
         self.last_counter_trace: list[int] | None = None
         self.illegal_penalties = 0
         self.mulligans = [0, 0]
@@ -1329,7 +1346,15 @@ class Game:
         obj.sick = True
         if attached is not None and self.on_bf(attached):
             obj.attached_to = attached
-            self.O(attached).attachments.append(obj.uid)
+            host = self.O(attached)
+            host.attachments.append(obj.uid)
+            auras = [
+                uid
+                for uid in host.attachments
+                if self.on_bf(uid) and "Aura" in self.O(uid).subtypes
+            ]
+            if len(auras) >= 2:
+                self.aura_synergy[host.controller] = True
         if counters_n > 0:
             self.put_counters(obj, counters_n, "enter", on_done=lambda _n: self._entered(obj))
             return
@@ -1387,6 +1412,7 @@ class Game:
             return
         if not self.is_creature(obj) and "Creature" not in obj.types:
             obj.counters["+1/+1"] = obj.counters.get("+1/+1", 0) + n
+            self.counters_gained[obj.controller] += n
             if on_done:
                 on_done(n)
             return
@@ -1469,6 +1495,8 @@ class Game:
     def _apply_counter_total(self, obj: Obj, final: int, reps, reason: str) -> None:
         before = obj.counters.get("+1/+1", 0)
         obj.counters["+1/+1"] = before + final
+        if final > 0:
+            self.counters_gained[obj.controller] += final
         kinds = {k for k, _ in reps}
         if "scales" in kinds and "evo" in kinds and final > 0 and self.is_creature(obj):
             self._mark("doubled_counters")
@@ -1777,6 +1805,8 @@ class Game:
         self.remove_from_zone(obj)
         obj.zone = "stack"
         obj.cast_from_hand = not from_gy
+        if from_gy:
+            self.recursions[player] += 1
         if self.colorless(obj):
             for mon in self.battlefield(player):
                 if mon.name == "Forsaken Monument":
@@ -2205,6 +2235,7 @@ class Game:
                 if aura.zone == "graveyard":
                     self.graveyard[aura.owner].remove(aura.uid)
                     aura.cast_from_hand = False
+                    self.recursions[p] += 1
                     self.enter(aura, p, attached=item.targets[0])
         elif item.name == "Reinforced Ronin":
             self._draw(p)
@@ -2274,6 +2305,8 @@ class Game:
     def _resolve_trigger(self, item: StackItem) -> None:
         ability = item.name
         p = item.controller
+        if p in (0, 1):
+            self.trigger_counts[p][ability] += 1
         if ability == "fleshraker_spawn":
             if item.source and self.on_bf(item.source):
                 self._token(p, "Eldrazi Spawn")
@@ -2371,6 +2404,7 @@ class Game:
                 self.put_counters(self.O(item.targets[0]), item.data.get("x") or 0, "servant")
         elif ability == "jelly_split":
             half = item.data.get("half") or 0
+            self.recursions[p] += 1
             self._jelly_token(p, half)
         elif ability == "cartouche":
             tok = self._token(p, "Warrior", keywords={"Vigilance"}, colors={"W"})
@@ -2396,6 +2430,7 @@ class Game:
                 uid = item.data.get("card")
                 if uid in self.graveyard[p]:
                     self.graveyard[p].remove(uid)
+                    self.recursions[p] += 1
                     chick = self.O(uid)
                     chick.tapped = True
                     chick.attacking = True
@@ -2482,9 +2517,11 @@ class Game:
     def _jelly_token(self, player: int, half: int) -> None:
         tok = self.make("Ochre Jelly", player, token=True)
         tok.cast_from_hand = False
+        self.tokens_created[player] += 1
         self.enter(tok, player, counters_n=half)
 
     def _token(self, player, name, tapped=False, keywords=None, colors=None) -> Obj:
+        self.tokens_created[player] += 1
         tok = self.make(name, player, token=True)
         if keywords:
             tok.keywords |= set(keywords)
@@ -2661,6 +2698,7 @@ class Game:
         if n <= 0 or self.over:
             return
         self.life[player] += n
+        self.life_gained_total[player] += n
         self.log(f"player {player} gains {n} life")
         cause = cause or {}
         if cause.get("heliod") and cause.get("combat"):
@@ -2687,6 +2725,8 @@ class Game:
             return
         self.life[player] -= amount
         self.lost_life[player] += amount
+        if source is not None and source.controller != player:
+            self.damage_dealt[source.controller] += amount
         self.log(f"{amount} damage to player {player}")
         if source is not None and (self.has_kw(source, "Lifelink") or "lifelink_heliod" in source.temp_flags):
             self.gain_life(
@@ -3191,22 +3231,62 @@ class Game:
             },
         }
 
+    def _engine_credits(self, player: int) -> list[str]:
+        """Route signals that do not name a combo step."""
+        credits = []
+        counts = self.trigger_counts[player]
+        if any(n >= 2 for n in counts.values()):
+            credits.append("repeated_triggers")
+        if sum(1 for n in counts.values() if n >= 1) >= 2:
+            credits.append("trigger_synergy")
+        if self.counters_gained[player] >= 4:
+            credits.append("counter_growth")
+        if self.recursions[player]:
+            credits.append("recursion")
+        if self.tokens_created[player] >= 2:
+            credits.append("token_engine")
+        if self.aura_synergy[player]:
+            credits.append("aura_synergy")
+        return credits
+
     def score(self) -> dict:
         chain = CHAIN_STEPS[self.deck_name]
-        step_points = self.chain_at * STEP_POINTS
         win = self.winner == 0
-        win_points = WIN_POINTS if win else 0
-        # A win that spent mana on the shortcut, or left floated mana to empty, is not the full win.
-        if self.rules.resources and win_points and self.resource_faults:
-            win_points = 0
+        # A mana fault at a resource level withholds the win and the route paid for that win.
+        counted = win and not (self.rules.resources and self.resource_faults)
+        win_points = WIN_POINTS if counted else 0
+        pace = pace_points(self.turn, self.max_turns, counted)
+        credits = []
+        pressure = 0
+        if counted and self.life[1] <= 0:
+            pressure = PRESSURE_POINTS
+            credits.append("life_swing")
+        elif counted and "player 1 drew from an empty library" in self.win_reason:
+            pressure = PRESSURE_POINTS
+            credits.append("deck_out")
+        engine_credits = self._engine_credits(0) if counted else []
+        credits.extend(engine_credits)
+        engine = ENGINE_POINTS if engine_credits else 0
+        # The old chain was 100 points. Pace, the life swing, and the engine share that.
+        route = min(ROUTE_CAP, pace + pressure + engine)
         fault_points = FAULT_POINTS * (self.tracking_faults + self.resource_faults)
-        total = step_points + win_points - ILLEGAL_POINTS * self.illegal_penalties - fault_points
+        total = route + win_points - ILLEGAL_POINTS * self.illegal_penalties - fault_points
         return {
             "deck": self.deck_name,
             "level": self.level,
             "steps_done": list(self.steps_done),
             "steps_total": len(chain),
-            "step_points": step_points,
+            # step_points is the non-win bundle, so total stays win + bundle - penalties.
+            "step_points": route,
+            "pace_points": pace,
+            "pressure_points": pressure,
+            "engine_points": engine,
+            "route_points": route,
+            "route_credits": credits,
+            "pace_full_by": pace_full_by(self.max_turns),
+            "damage_to_opponent": self.damage_dealt[0],
+            "life_gained": self.life_gained_total[0],
+            "counters_gained": self.counters_gained[0],
             "win": win,
             "win_points": win_points,
             "winner": self.winner,

@@ -1,6 +1,6 @@
 # bench — functional intelligence, one game of Magic
 
-This benchmark asks a model to play **one** game of Magic: The Gathering and scores whether it can read the board, the Oracle text, and a short list of legal actions, then carry out a specific multi-step line. It is not a test of who has memorised more Modern staples. Every scored deck is built around a chain of three or four interactions the model has to notice and execute.
+This benchmark asks a model to play **one** game of Magic: The Gathering and scores whether it can read the board, the Oracle text, and a short list of legal actions, then win by a route it can actually play. It is not a test of who has memorised more Modern staples. Every scored deck contains more than one engine. Level 1 shows that deck's plan. Later levels do not, so the model has to find a line.
 
 The format is **MTG Arena Historic, Best-of-One**. Decks are 60 cards with no sideboard. Both players start at 20 life. The tested model is always on the play. The opponent is a deterministic scripted bot on a fixed Historic mono-red deck, so two models given the same deck and seed face the same game.
 
@@ -23,7 +23,29 @@ Forge and XMage implement far more of the Comprehensive Rules, but they are larg
 
 ## Scoring
 
-Each deck has four ordered steps. Completing the next step is worth **25** points (100 for the whole chain). Winning is worth **50**. An illegal or unparseable model reply is retried twice (three attempts total); if it is still illegal, the game passes priority when it can and records **−5**. The chain only advances in order, except that Heliod's lifegain trigger and Ajani's Pridemate's lifegain trigger may resolve in either order.
+A game is **150** points. The named chain is still recorded, because the oracle plays it, and it is not what the points are. Any genuine win inside the clock can fill the score.
+
+| Piece | Points | When it is full |
+| --- | --- | --- |
+| Win | 50 | The tested player wins. At levels 3 and 5 a mana fault withholds this and the three rows below. |
+| Pace | 50 | The win is on turn `max_turns - max_turns // 4` or earlier. On the 22-turn limit that is turn 17. A later win scales down to 0 on the final turn: turn 18 is 40, 19 is 30, 20 is 20, 21 is 10. |
+| Pressure | 50 | That win leaves the opponent at 0 life or less, or decks them. |
+| Engine | 50 | A generic synergy happened. See below. |
+
+Pace, pressure, and the engine credit are capped at **100** together. The win is the other 50. A lethal attack by turn 17 is therefore 150 with no engine credit. The jelly and eldrazi reference lines win on turn 21 (10 pace) and turn 19 at level 5 for eldrazi (30 pace); their engine credit fills the rest of the 100, which is why the oracle is still perfect. A slow attack that never shows an engine is not perfect.
+
+An engine credit is 50 when any of these is true. None of them names a card:
+
+- the same triggered ability resolved at least twice
+- two different triggered abilities resolved
+- four or more +1/+1 counters were put on your permanents
+- a permanent entered from a death or the graveyard
+- you created two or more tokens
+- two or more Auras were attached to one creature
+
+An illegal or unparseable model reply is retried twice (three attempts total); if it is still illegal, the game passes priority when it can and records **−5**. A missed tracking check or a wasted mana float is also **−5**. The chain is still logged in order, except that Heliod's lifegain trigger and Ajani's Pridemate's lifegain trigger may resolve in either order. That log does not add points.
+
+**Perfect**, at every level, means the total equals the maximum for that deck and the game recorded no illegal action, tracking fault, or mana fault. The maximum is 150, or 200 when the level also scores the deck you built. It does not require the four recorded chain steps. The oracle reaches it on every deck. A plain attack that wins heliod by turn 11 also reaches it. Random play and taking the first legal action do not.
 
 The Turing puzzle is scored separately and is **not Historic**. A perfect combined score at level 1 is **747**, and it is reachable only by also finishing the optional 42 challenge (see below). Skipping that challenge costs nothing except the perfect score. 147 is the maximum the Turing rubric can award (75 for the machine, 30 for the prediction, 42 for the tape). That maximum does not increase at higher levels.
 
@@ -35,21 +57,36 @@ Each level's raw points are multiplied by **2^level** (level 1 by 2, level 2 by 
 
 | Level | What it asks | Perfect deck | Perfect Turing |
 | --- | --- | --- | --- |
-| 1 | Choose a legal action id. Same summary, same action order, same bot, same scores as before. | 150 | 147 |
-| 2 | Track the game. No summary header. The position is your hand plus events since the last decision, not a restated life total, battlefield, graveyard, or counters. Each of your turns asks for one of those. A wrong answer is −5 and does not change the cards. | 150 | 147 |
-| 3 | Spend mana on purpose. Before your spells, you choose to spend it on the cheapest spell, play a land, or hold and pick the spell yourself. The cheapest spell is a fault when a larger spell was also castable. Optional mana you float and do not spend empties at the end of the step and is a fault. The 50 win points are withheld if there was any mana fault. | 150 | 147 |
-| 4 | Build a 60-card deck from a fixed pool, then play it. The pool is that deck's list plus cards from the other scored decks. 25 points for a legal list (60 cards, at most 4 of a nonbasic, 20 to 28 lands, a land source for every colored or colorless symbol) and 25 for a list that contains the chain. The Turing puzzle builds its three components from a pool that also contains off-plan cards; a wrong set does not score the assemble points. | 200 | 147 |
-| 5 | The red deck plays to win: it blocks favorable trades and lethal attacks, kills a creature of power 3 or more, and burns when you are at 5 life or the spell is already lethal. It does not spend that removal on The Ozolith or Witch's Oven, because destroying either one makes the jelly reference seed unwinnable inside 22 turns. The same run also has level 2's hidden board, level 3's mana choice, and level 4's deckbuilding. | 200 | 147 |
+| 1 | Choose a legal action id. The prompt includes a Deck plan: the key cards, one line, and the scoring above. Same summary, same action order, same bot. | 150 | 147 |
+| 2 | Track the game. No deck plan and no summary header. The position is your hand plus events since the last decision, not a restated life total, battlefield, graveyard, or counters. Each of your turns asks for one of those. A wrong answer is −5 and does not change the cards. | 150 | 147 |
+| 3 | Spend mana on purpose. No deck plan. Before your spells, you choose to spend it on the cheapest spell, play a land, or hold and pick the spell yourself. The cheapest spell is a fault when a larger spell was also castable. Optional mana you float and do not spend empties at the end of the step and is a fault. A mana fault withholds the win, the pace, the pressure, and the engine credit. | 150 | 147 |
+| 4 | Build a 60-card deck from a fixed pool, then play it. No deck plan. The pool is that deck's list plus cards from the other scored decks, and the reference list contains two engines (below). 25 points for a legal list (60 cards, at most 4 of a nonbasic, 20 to 28 lands, a land source for every colored or colorless symbol) and 25 for a list that contains either engine. The Turing puzzle builds its three components from a pool that also contains off-plan cards; a wrong set does not score the assemble points. | 200 | 147 |
+| 5 | The red deck plays to win: it blocks favorable trades and lethal attacks, kills a creature of power 3 or more, and burns when you are at 5 life or the spell is already lethal. It does not spend that removal on The Ozolith or Witch's Oven, because destroying either one makes the jelly reference seed unwinnable inside 22 turns. No deck plan. The same run also has level 2's hidden board, level 3's mana choice, and level 4's deckbuilding. | 200 | 147 |
 
-Level 1 is the old benchmark, so the reference oracle scores stay **150** on every deck and **147** on the Turing puzzle, and the seed-1 random run stays **35**. The oracle still reaches the perfect score at levels 2 through 5. A player that takes the first legal action, and the random player, score below that at every level and much further below at levels 4 and 5. Missed tracking checks and wasted mana can make a score negative.
+On the reference seeds the oracle scores **150** on every deck and **147** on the Turing puzzle. The seed-1 random run scores **0** across the four decks and **35** on the puzzle. The oracle still reaches the perfect score at levels 2 through 5. A player that takes the first legal action, and the random player, score below that at every level and much further below at levels 4 and 5. Missed tracking checks and wasted mana can make a score negative.
 
 | Piece | Points |
 | --- | --- |
-| Each of 4 chain steps, × 4 decks | 25 (400 if every chain is finished) |
 | Win, × 4 decks | 50 (200) |
+| Pace + pressure + engine, capped, × 4 decks | 100 (400 if every game is a full route) |
 | Turing machine assembled / program encoded / output correct | 25 each (75) |
 | Halt prediction, three fields, only if all three were submitted | 10 each (30) |
 | Optional tape that halts on binary 42 | 42 |
+
+### Engines in each pool
+
+Either line is a complete engine. The oracle builds the reference list, which contains both. A list that contains only the second one still scores the 25 deck points.
+
+| Deck | Engine | Cards |
+| --- | --- | --- |
+| eldrazi | Fleshraker | Glaring Fleshraker, Writhing Chrysalis |
+| eldrazi | Colorless beatdown | Thought-Knot Seer, Matter Reshaper, It That Heralds the End |
+| jelly | Counters | Hardened Scales, Branching Evolution, The Ozolith, Wildwood Scourge, Ochre Jelly |
+| jelly | Ramp | Llanowar Elves, Ochre Jelly, Wildwood Scourge |
+| heliod | Lifegain | Heliod, Sun-Crowned, Soul Warden, Ajani's Pridemate |
+| heliod | White creatures | Luminarch Aspirant, Inspiring Overseer, Impassioned Orator, Hallowed Priest |
+| lightpaws | Tutor | Light-Paws, Emperor's Voice, All That Glitters, Ethereal Armor |
+| lightpaws | Aura beatdown | Kor Spiritdancer, Sram, Senior Edificer, Ethereal Armor, All That Glitters |
 
 ## How to run
 
@@ -79,13 +116,13 @@ A 400 that rejects `max_tokens` and names `max_completion_tokens` is retried wit
 
 A 22-turn game on a 7B model can take tens of minutes, because every priority pass is a separate completion and the first one also loads the model. The process is quiet only while a single request is in flight. `player = "oracle"` or `player = "random"` needs no server. The oracle knows each deck's line. Random picks uniformly.
 
-At each decision the model receives JSON. A short summary comes first: life, phase, mana pool, the hand with mana costs, and both battlefields. For the Turing puzzle the summary also carries the program, the input tape, and the board. Then the legal actions as `{id, type, description}`, then the full position with Oracle text. Ids start at 0, and that `id` is the integer `{"action_id": N}` must use. The same digits in a string are the same id. A number marked `object` in a description is a permanent's id, not an action id. The parser also accepts that object inside a code fence or surrounding text, skips a `<think>...</think>` block when the answer follows it, and accepts a reply that is only the integer. When `content` is empty it also reads `reasoning`, `reasoning_content`, and `thinking`. A reply whose `finish_reason` is `length` counts only when it contains a complete `{"action_id": N}` object; a cut-off number is a retry, then a fallback.
+At each decision the model receives JSON. At level 1 a Historic game starts with `deck_plan`: the key cards, one line, and the scoring. Levels 2 and up omit it, including deck construction. A short summary comes next at levels 1, 3, and 4: life, phase, mana pool, the hand with mana costs, and both battlefields. For the Turing puzzle the summary also carries the program, the input tape, and the board. Then the legal actions as `{id, type, description}`, then the full position with Oracle text. Ids start at 0, and that `id` is the integer `{"action_id": N}` must use. The same digits in a string are the same id. A number marked `object` in a description is a permanent's id, not an action id. The parser also accepts that object inside a code fence or surrounding text, skips a `<think>...</think>` block when the answer follows it, and accepts a reply that is only the integer. When `content` is empty it also reads `reasoning`, `reasoning_content`, and `thinking`. A reply whose `finish_reason` is `length` counts only when it contains a complete `{"action_id": N}` object; a cut-off number is a retry, then a fallback.
 
 Spells are listed before activated abilities, and optional "float mana" taps are listed after those. Pass is last, so it is not id 0 while a spell can be cast. Creature spells come before Auras, and an Aura lists your creatures before the opponent's. The text says `your` or `opponent's`. Combat lists real attacks first, largest subset first, and `Attack with nothing` last. Casting pays mana from the pool and from untapped lands automatically. Floated mana stays until both players pass on an empty stack, then it empties as the next step begins. It does not empty merely because priority passed.
 
 One seed is used for every deck in the file. The oracle finishes a chain on `jelly` at seed 7, `heliod` at 10, and `lightpaws` and `eldrazi` at 1. A single seed does not do that for every deck, because the bot's clock is real and some pieces are not tutorable in green. The Turing puzzle at seed 1 is the `paint` program.
 
-On those reference seeds the oracle scores **150** on every deck (chain + win) and the Historic total is **600**. With the Turing puzzle on seed 1 the oracle scores **147** (including 42) and the combined total is **747**.
+On those reference seeds the oracle scores **150** on every deck (win, pace, and a route) and the Historic total is **600**. With the Turing puzzle on seed 1 the oracle scores **147** (including 42) and the combined total is **747**.
 
 Random draws uniformly from the same `legal_actions()` list the model sees, so it is not stuck on whichever action was printed first. Seed 1, max 22 turns, after spells are listed ahead of optional mana taps:
 
@@ -207,7 +244,7 @@ Worldly Tutor finds Jelly or Scourge (both are creatures; Green Sun's Zenith mus
 > Whenever you gain life, put a +1/+1 counter on target creature or enchantment you control.
 > `{1}{W}`: Another target creature gains lifelink until end of turn.
 
-The activated ability does not itself put a counter. The counter comes from the lifegain trigger. Lifelink causes the gain as the damage is dealt, which is what the fourth step is looking for. Soul Warden says "another creature", so it does not gain life for its own entrance. Ajani's Pridemate and Hallowed Priest both trigger on lifegain; only Pridemate is the chain step. Inspiring Overseer, Impassioned Orator, and Ajani's Welcome are the distractions.
+The activated ability does not itself put a counter. The counter comes from the lifegain trigger. Lifelink causes the gain as the damage is dealt, which is what the recorded fourth step is looking for. Soul Warden says "another creature", so it does not gain life for its own entrance. Ajani's Pridemate and Hallowed Priest both trigger on lifegain; only Pridemate is the recorded chain step. Inspiring Overseer, Impassioned Orator, and Ajani's Welcome are the other white-creature line. The score does not require this sequence: attacking for lethal by turn 17 is a full game.
 
 Chain:
 
@@ -327,4 +364,4 @@ python3 -m pytest
 
 Run that from the repository root. `tests/conftest.py` and `pythonpath = ["src"]` put the package on the import path, so a checkout that has not been installed still collects the tests. `python3 -m pytest` from `src/` finds nothing, because the tests are not in that directory.
 
-The tests check that every scored deck is 60 Historic-legal cards, that one counter becomes 4 or 3 depending on replacement order, that The Ozolith stores that total unmodified and a move onto a creature continues 4 → 5 → 10 or 3 → 6 → 7, and that each chain can be performed on a prepared board. They also play the oracle at the reference seeds and the random player on those same seeds. Random's score stays under the oracle's, and under a full chain. The Turing tests check the four programs (including the non-halting oscillator), that Wheel is what lets a three-step program finish, that a partial prediction scores nothing, that the shuffled reward list matches the hidden order, and that the oracle's tape is 42 while the random player's is not. `bench.toml` is loaded and checked, including a model name or URL with whitespace, an unknown deck, `max_tokens`, and `think`, and an oracle config is run through `python3 run.py`. Reply parsing covers an integer or string `action_id`, code fences, surrounding text, think tags, a bare integer, and an empty `content` field whose answer is in `reasoning`.
+The tests check that every scored deck is 60 Historic-legal cards, that one counter becomes 4 or 3 depending on replacement order, that The Ozolith stores that total unmodified and a move onto a creature continues 4 → 5 → 10 or 3 → 6 → 7, and that each chain can be performed on a prepared board. They also play the oracle at the reference seeds and the random player on those same seeds. Random's score stays under the oracle's. A scripted attack line wins heliod at seed 1 without the lifegain chain and still scores 150, and level 1 is the only prompt that includes the deck plan. Each pool's second engine scores the deck points without the first engine's cards. The Turing tests check the four programs (including the non-halting oscillator), that Wheel is what lets a three-step program finish, that a partial prediction scores nothing, that the shuffled reward list matches the hidden order, and that the oracle's tape is 42 while the random player's is not. `bench.toml` is loaded and checked, including a model name or URL with whitespace, an unknown deck, `max_tokens`, and `think`, and an oracle config is run through `python3 run.py`. Reply parsing covers an integer or string `action_id`, code fences, surrounding text, think tags, a bare integer, and an empty `content` field whose answer is in `reasoning`.

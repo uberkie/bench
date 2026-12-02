@@ -376,9 +376,12 @@ def _print_config(cfg: Config) -> None:
 
 
 def _print_game(result: dict) -> None:
+    credits = ",".join(result.get("route_credits") or []) or "-"
     print(
         f"{result['deck']}: score {result['total']}  "
-        f"steps {result['steps_done']}  win={result['win']}  "
+        f"win={result['win']} turn={result['turns']} "
+        f"pace={result.get('pace_points', 0)} pressure={result.get('pressure_points', 0)} "
+        f"engine={result.get('engine_points', 0)} credits={credits}  "
         f"({result['win_reason']})  life={result['life']}  "
         f"{_decision_counts(result)}",
         flush=True,
@@ -396,8 +399,11 @@ def _decision_counts(result: dict) -> str:
 
 
 def _game_detail(result: dict) -> str:
-    steps = len(result["steps_done"])
-    return f"steps={steps} win={result['win']} {result['win_reason']}"
+    return (
+        f"turn={result.get('turns', 0)} win={result['win']} "
+        f"pace={result.get('pace_points', 0)} pressure={result.get('pressure_points', 0)} "
+        f"engine={result.get('engine_points', 0)} {result['win_reason']}"
+    )
 
 
 def _copy_trace(source: Path, destination: Path) -> None:

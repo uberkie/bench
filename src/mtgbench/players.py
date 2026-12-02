@@ -11,6 +11,7 @@ import urllib.request
 from typing import Any, NamedTuple
 
 from mtgbench.actions import Action
+from mtgbench.decks import DECK_PLANS
 from mtgbench.levels import rules_for
 from mtgbench.progress import progress
 
@@ -1258,24 +1259,44 @@ def _rules_of(player):
     return rules_for(1)
 
 
-def _build_prompt(obs: dict, listing: list[dict], instructions: str, *, summary: bool) -> dict:
-    """Level 1 leads with the summary. Later tracking levels omit it."""
+def _deck_plan_for(obs: dict, rules) -> str | None:
+    """The deck's line and the score. Level 1 only; later levels have to find one."""
+    if getattr(rules, "level", 1) != 1:
+        return None
+    if not isinstance(obs, dict):
+        return None
+    return DECK_PLANS.get(obs.get("deck"))
+
+
+def _build_prompt(
+    obs: dict,
+    listing: list[dict],
+    instructions: str,
+    *,
+    summary: bool,
+    deck_plan: str | None = None,
+) -> dict:
+    """Level 1 leads with the plan and the summary. Later tracking levels omit both."""
     if summary:
-        return {
+        body = {
             "instructions": instructions,
             "summary": _position_summary(obs),
             "legal_actions": listing,
             "position": obs,
         }
-    note = (
-        " Life totals, creatures, counters, and graveyards are not restated. "
-        "Track them from earlier events. The opponent's hand is not shown."
-    )
-    return {
-        "instructions": instructions + note,
-        "legal_actions": listing,
-        "position": obs,
-    }
+    else:
+        note = (
+            " Life totals, creatures, counters, and graveyards are not restated. "
+            "Track them from earlier events. The opponent's hand is not shown."
+        )
+        body = {
+            "instructions": instructions + note,
+            "legal_actions": listing,
+            "position": obs,
+        }
+    if deck_plan:
+        return {"deck_plan": deck_plan, **body}
+    return body
 
 
 def _position_summary(obs: dict) -> dict:
@@ -1409,9 +1430,16 @@ class OpenAIPlayer:
             raise RuntimeError("no legal actions")
         listing = [{"id": i, "type": a.type, "description": a.desc} for i, a in enumerate(actions)]
         instructions = _action_instructions(str(obs.get("format") or ""), len(actions))
-        # Level 1 puts the summary and the legal list before the full Oracle text.
-        # Level 2 and level 5 omit that header. The position is already a partial view.
-        prompt = _build_prompt(obs, listing, instructions, summary=_rules_of(self).summary)
+        # Level 1 puts the deck plan, the summary, and the legal list before the Oracle text.
+        # Level 2 and level 5 omit that header. The plan is level 1 only.
+        rules = _rules_of(self)
+        prompt = _build_prompt(
+            obs,
+            listing,
+            instructions,
+            summary=rules.summary,
+            deck_plan=_deck_plan_for(obs, rules),
+        )
         last_error = ""
         attempts: list[dict] = []
         for attempt in range(self.retries + 1):
