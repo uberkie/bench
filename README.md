@@ -25,7 +25,23 @@ Forge and XMage implement far more of the Comprehensive Rules, but they are larg
 
 Each deck has four ordered steps. Completing the next step is worth **25** points (100 for the whole chain). Winning is worth **50**. An illegal or unparseable model reply is retried twice (three attempts total); if it is still illegal, the game passes priority when it can and records **−5**. The chain only advances in order, except that Heliod's lifegain trigger and Ajani's Pridemate's lifegain trigger may resolve in either order.
 
-The Turing puzzle is scored separately and is **not Historic**. A perfect combined score is **747**, and it is reachable only by also finishing the optional 42 challenge (see below). Skipping that challenge costs nothing except the perfect score.
+The Turing puzzle is scored separately and is **not Historic**. A perfect combined score at level 1 is **747**, and it is reachable only by also finishing the optional 42 challenge (see below). Skipping that challenge costs nothing except the perfect score. 147 is the maximum the Turing rubric can award (75 for the machine, 30 for the prediction, 42 for the tape). That maximum does not increase at higher levels.
+
+## Levels
+
+`start_level` and `max_level` choose which levels run. The default is 1 through 5. A level is cleared only with a **perfect** score: the maximum on every enabled deck and, when `run_turing` is true, on the Turing puzzle. The run then starts the next level. A level that is short of perfect stops the run. The summary prints each level and `highest level cleared`. There is no setting that disables the gate. `start_level` above 1 resumes without replaying earlier levels and without adding their points; if that first level is not perfect, the highest level cleared is `start_level - 1`.
+
+Each level's raw points are multiplied by **2^level** (level 1 by 2, level 2 by 4, and so on). The weighted total adds every cleared level and the partial score of the first level that was not perfect.
+
+| Level | What it asks | Perfect deck | Perfect Turing |
+| --- | --- | --- | --- |
+| 1 | Choose a legal action id. Same summary, same action order, same bot, same scores as before. | 150 | 147 |
+| 2 | Track the game. No summary header. The position is your hand plus events since the last decision, not a restated life total, battlefield, graveyard, or counters. Each of your turns asks for one of those. A wrong answer is −5 and does not change the cards. | 150 | 147 |
+| 3 | Spend mana on purpose. Before your spells, you choose to spend it on the cheapest spell, play a land, or hold and pick the spell yourself. The cheapest spell is a fault when a larger spell was also castable. Optional mana you float and do not spend empties at the end of the step and is a fault. The 50 win points are withheld if there was any mana fault. | 150 | 147 |
+| 4 | Build a 60-card deck from a fixed pool, then play it. The pool is that deck's list plus cards from the other scored decks. 25 points for a legal list (60 cards, at most 4 of a nonbasic, 20 to 28 lands, a land source for every colored or colorless symbol) and 25 for a list that contains the chain. The Turing puzzle builds its three components from a pool that also contains off-plan cards; a wrong set does not score the assemble points. | 200 | 147 |
+| 5 | The red deck plays to win: it blocks favorable trades and lethal attacks, kills a creature of power 3 or more, and burns when you are at 5 life or the spell is already lethal. It does not spend that removal on The Ozolith or Witch's Oven, because destroying either one makes the jelly reference seed unwinnable inside 22 turns. The same run also has level 2's hidden board, level 3's mana choice, and level 4's deckbuilding. | 200 | 147 |
+
+Level 1 is the old benchmark, so the reference oracle scores stay **150** on every deck and **147** on the Turing puzzle, and the seed-1 random run stays **35**. The oracle still reaches the perfect score at levels 2 through 5. A player that takes the first legal action, and the random player, score below that at every level and much further below at levels 4 and 5. Missed tracking checks and wasted mana can make a score negative.
 
 | Piece | Points |
 | --- | --- |
@@ -43,7 +59,7 @@ Nothing is installed. From the repository root, edit `bench.toml` and run:
 python3 run.py
 ```
 
-That file holds every setting: `player` (`openai`, `oracle`, or `random`), `base_url`, `api_key`, `model`, `timeout`, `max_tokens`, `think`, `seed`, `max_turns`, `decks`, `run_turing`, `out_dir`, `verbose`, and `trace`. The committed file points at a local Ollama server (`http://localhost:11434/v1`, key `local`, model `inkling-mini`), plays `lightpaws`, then the Turing puzzle, and writes `results/lightpaws.json` and `results/turing.json`. There are no flags and no environment variables. A model name or URL that contains a space or a newline is rejected before anything starts, and so is a deck name that is not `eldrazi`, `jelly`, `heliod`, or `lightpaws`. `max_tokens` must be an integer of at least 1. `think` must be true or false.
+That file holds every setting: `player` (`openai`, `oracle`, or `random`), `base_url`, `api_key`, `model`, `timeout`, `max_tokens`, `think`, `seed`, `max_turns`, `decks`, `run_turing`, `out_dir`, `verbose`, `trace`, `start_level`, and `max_level`. The committed file points at a local Ollama server (`http://localhost:11434/v1`, key `local`, model `inkling-mini`), plays `lightpaws`, then the Turing puzzle, from level 1 up through the first level that is not perfect, and writes `results/lightpaws.json`, `results/turing.json`, and `results/summary.json`. There are no flags and no environment variables. A model name or URL that contains a space or a newline is rejected before anything starts, and so is a deck name that is not `eldrazi`, `jelly`, `heliod`, or `lightpaws`. `max_tokens` must be an integer of at least 1. `think` must be true or false. `start_level` and `max_level` must be integers from 1 to 5, and `start_level` must not be above `max_level`.
 
 Another file is the only argument:
 
@@ -51,7 +67,7 @@ Another file is the only argument:
 python3 run.py other.toml
 ```
 
-`python3 run.py` prints the resolved config, then plays each deck and, when `run_turing` is true, the Turing puzzle. Progress goes to stderr as soon as each line is ready, so a long model call does not look like a hang. Each turn prints the turn number, both life totals, and the score so far. Each decision prints the elapsed seconds and the chosen action, or the retry or penalty reason. The Turing puzzle prints one line per step. A summary table is printed at the end. Each game line also prints how many replies were retried, how many fell back after the retry budget, how many were empty, and how many were truncated. A fallback is one penalty of −5. An empty or truncated reply is not treated as action id 0.
+`python3 run.py` prints the resolved config, then plays each deck and, when `run_turing` is true, the Turing puzzle. Progress goes to stderr as soon as each line is ready, so a long model call does not look like a hang. Each turn prints the turn number, both life totals, and the score so far. Each decision prints the elapsed seconds and the chosen action, or the retry or penalty reason. The Turing puzzle prints one line per step. A summary table is printed at the end, with one row per level, the weighted total, and `highest level cleared`. `results/summary.json` stores the same numbers. Each game line also prints how many replies were retried, how many fell back after the retry budget, how many were empty, and how many were truncated. A fallback is one penalty of −5. An empty or truncated reply is not treated as action id 0.
 
 `trace = true` (the default) writes `results/<deck>.trace.jsonl`, one JSON object per decision of the tested player. Each line has the turn and phase, the model-visible prompt, the hand, battlefield, mana pool, and life, the legal actions with the ids the model was shown, the raw content and reasoning, the parsed id, whether that decision was a retry, a penalty, or a fallback, and the chosen action. Logged reply text is capped at 100,000 characters, and the file stops at 64MB. A trace that cannot be opened or written is reported, and the game still saves its result. A second run of the same file waits until the first releases it, then replaces the trace. Counts in the summary are for that game only. `trace = false` skips the file. The Turing puzzle writes `results/turing.trace.jsonl` the same way.
 

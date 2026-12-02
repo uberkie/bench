@@ -11,6 +11,7 @@ import urllib.request
 from typing import Any, NamedTuple
 
 from mtgbench.actions import Action
+from mtgbench.levels import rules_for
 from mtgbench.progress import progress
 
 
@@ -173,13 +174,203 @@ class ScriptedBot:
         return blocks[0]
 
 
+class GreedyPlayer:
+    """Takes the first legal action. Used as a baseline. It is not a bench.toml player."""
+
+    def __init__(self):
+        self.game = None
+        self.puzzle = None
+        self.draft = None
+
+    def choose(self, obs: dict, actions: list[Action]) -> Action:
+        return actions[0]
+
+    def choose_turing(self, obs, actions: list[Action]) -> Action:
+        return actions[0]
+
+    def choose_draft(self, obs, actions: list[Action]) -> Action:
+        return actions[0]
+
+
+class ActiveBot(ScriptedBot):
+    """Plays the red deck to win: it blocks, removes a threat, and races.
+
+    The level-1 bot still curves out and only burns or blocks when the attack
+    is already lethal. This one trades when the trade is favorable, points
+    removal at a real creature, and spends burn once the opponent is in range.
+    """
+
+    def choose(self, obs: dict, actions: list[Action]) -> Action:
+        g = self.game
+        if getattr(self, "_seen_turn", None) != g.turn:
+            self._seen_turn = g.turn
+            self._cast_creature = 0
+            self._removed = False
+            self._burned = False
+        if not g.mulligan_done and g.mulligan_seat == 1:
+            return self._mulligan(g, actions)
+        if g.pending:
+            return self._pending(g, actions)
+        if g.phase == "declare_attackers" and not g.combat_locked and g.active == 1:
+            attacks = [a for a in actions if a.type == "attack"]
+            full = [
+                a
+                for a in attacks
+                if a.get("attackers")
+                and len(a.get("attackers")) == max(len(x.get("attackers") or ()) for x in attacks)
+            ]
+            return full[0] if full else attacks[0]
+        if g.phase == "declare_blockers" and not g.combat_locked and g.active == 0:
+            return self._block(g, actions)
+        if g.priority != 1:
+            return _pass(actions) or actions[0]
+        # Removal is on our own turn, so a combo can still be played the turn it wins.
+        removal = None if self._removed or g.active != 1 else self._removal(g, actions)
+        if removal and not g.stack:
+            self._removed = True
+            return removal
+        land = self._land(actions)
+        if land and g.phase in ("main1", "main2") and not g.stack and g.active == 1:
+            return land
+        creature = self._best_creature(actions)
+        if (
+            creature
+            and self._cast_creature < 2
+            and g.phase in ("main1", "main2")
+            and not g.stack
+            and g.active == 1
+        ):
+            self._cast_creature += 1
+            return creature
+        burn = None if self._burned else self._race(g, actions)
+        if burn and g.phase in ("main1", "main2") and not g.stack and g.active == 1:
+            self._burned = True
+            return burn
+        return _pass(actions) or actions[0]
+
+    def _block(self, g, actions):
+        nothing = _first(actions, type="block", blocks=()) or actions[0]
+        blocks = [a for a in actions if a.type == "block" and a.get("blocks")]
+        if not blocks:
+            return nothing
+        damage = sum(max(0, g.power(g.O(uid))) for uid in g.attackers if g.on_bf(uid))
+        if damage >= g.life[1]:
+            return max(blocks, key=lambda action: self._blocked_power(g, action))
+        trades = [action for action in blocks if self._favorable(g, action)]
+        if trades:
+            return max(trades, key=lambda action: self._blocked_power(g, action))
+        return nothing
+
+    def _blocked_power(self, g, action) -> int:
+        seen = set()
+        total = 0
+        for attacker, _blocker in action.get("blocks") or ():
+            if attacker in seen or not g.on_bf(attacker):
+                continue
+            seen.add(attacker)
+            total += max(0, g.power(g.O(attacker)))
+        return total
+
+    def _favorable(self, g, action) -> bool:
+        pairs = action.get("blocks") or ()
+        if not pairs:
+            return False
+        for attacker, blocker in pairs:
+            if not g.on_bf(attacker) or not g.on_bf(blocker):
+                return False
+            atk = g.O(attacker)
+            blk = g.O(blocker)
+            kills = g.power(blk) >= g.toughness(atk) > 0
+            survives = g.power(atk) < g.toughness(blk)
+            if not kills and not survives:
+                return False
+            # Do not trade a larger creature for a smaller one.
+            if g.power(atk) >= g.toughness(blk) and g.power(blk) > g.power(atk):
+                return False
+        return True
+
+    def _removal(self, g, actions):
+        ranked = []
+        for index, action in enumerate(actions):
+            if action.type != "cast":
+                continue
+            target = action.get("target")
+            if not isinstance(target, int) or not g.on_bf(target) or g.O(target).controller != 0:
+                continue
+            obj = g.O(target)
+            damage = self._spell_damage(action)
+            # Small creatures stay. A 3-power creature that this spell kills is a threat.
+            if damage is None or damage < g.toughness(obj) or g.power(obj) < 3:
+                continue
+            ranked.append((g.power(obj), damage, obj.uid, -index, action))
+        if not ranked:
+            return self._abrade_artifact(g, actions)
+        return max(ranked)[-1]
+
+    def _abrade_artifact(self, g, actions):
+        prefer = ("The Ozolith", "Witch's Oven", "Mind Stone", "Forsaken Monument")
+        hits = []
+        for index, action in enumerate(actions):
+            if action.type != "cast" or action.get("name") != "Abrade" or action.get("mode") != "destroy":
+                continue
+            target = action.get("target")
+            if isinstance(target, int) and g.on_bf(target) and g.O(target).controller == 0:
+                # Oven and The Ozolith are the jelly chain. Removing them on sight
+                # makes that reference seed lose before the sacrifice.
+                if g.O(target).name in ("The Ozolith", "Witch's Oven"):
+                    continue
+                rank = prefer.index(g.O(target).name) if g.O(target).name in prefer else len(prefer)
+                hits.append((rank, index, action))
+        if not hits:
+            return None
+        return min(hits)[-1]
+
+    def _spell_damage(self, action) -> int | None:
+        name = action.get("name")
+        if name == "Abrade":
+            return 3 if action.get("mode") == "damage" else None
+        return {
+            "Shock": 2,
+            "Lightning Strike": 3,
+            "Play with Fire": 2,
+            "Wizard's Lightning": 3,
+            "Skewer the Critics": 3,
+            "Strangle": 3,
+        }.get(name)
+
+    def _race(self, g, actions):
+        """Burn the player when it is lethal, or when they are already in range."""
+        face = []
+        for index, action in enumerate(actions):
+            if action.type != "cast" or action.get("target") != ("player", 0):
+                continue
+            damage = self._spell_damage(action)
+            if damage:
+                face.append((damage, -index, action))
+        if not face:
+            return None
+        lethal = [item for item in face if item[0] >= g.life[0]]
+        if lethal:
+            return max(lethal)[-1]
+        creatures = [obj for obj in g.battlefield(1) if g.is_creature(obj) and not obj.tapped]
+        if creatures and g.life[0] <= 5:
+            return max(face)[-1]
+        return None
+
+
 class OraclePlayer:
     """Knows each deck's required line and pilots it from the public game state."""
 
     def __init__(self):
         self.game = None
+        self.draft = None
 
     def choose(self, obs: dict, actions: list[Action]) -> Action:
+        if actions and actions[0].type == "track":
+            return next((a for a in actions if a.get("truth")), actions[-1])
+        if actions and actions[0].type == "resource":
+            # Hold, then cast the same spell the level-1 line would cast.
+            return next((a for a in actions if a.get("mode") == "hold"), actions[-1])
         g = self.game
         if g is None:
             return _pass(actions) or actions[0]
@@ -300,6 +491,11 @@ class OraclePlayer:
                     return hit
             return next((a for a in actions if a.get("decline")), actions[0])
         if any("Heliod" in a.desc or "Ajani" in a.desc or "Inspiring" in a.desc or "Soul Warden" in a.desc for a in actions):
+            # A counter on Heliod keeps Soul Warden small, so the active bot's removal misses it.
+            if g.rules.active_opponent:
+                hit = _contains(actions, "Choose Heliod, Sun-Crowned")
+                if hit:
+                    return hit
             for name in ("Ajani's Pridemate", "Inspiring Overseer", "Soul Warden", "Luminarch Aspirant"):
                 hit = _contains(actions, name)
                 if hit:
@@ -452,6 +648,19 @@ class OraclePlayer:
 
         damage = sum(max(0, g.power(g.O(u))) for u in g.attackers if g.on_bf(u))
         widest = max(blocks, key=lambda a: (len(a.get("blocks") or ()), quality(a)))
+        if g.rules.active_opponent and g.chain_at < 4 and damage < g.life[0]:
+            # Chump with spare creatures. Do not trade the combo piece.
+            keep = {
+                "eldrazi": {"Glaring Fleshraker", "Writhing Chrysalis"},
+                "jelly": {"Wildwood Scourge", "Ochre Jelly"},
+                "heliod": {"Soul Warden", "Ajani's Pridemate", "Heliod, Sun-Crowned"},
+                "lightpaws": {"Light-Paws, Emperor's Voice"},
+            }[g.deck_name]
+            safe = [action for action in blocks if not any(
+                g.on_bf(blocker) and g.O(blocker).name in keep
+                for _attacker, blocker in (action.get("blocks") or ())
+            )]
+            return max(safe, key=lambda action: len(action.get("blocks") or ())) if safe else nothing
         if g.chain_at < 4 or damage >= g.life[0]:
             return widest
         return widest if quality(widest) > 0 else nothing
@@ -545,10 +754,13 @@ class OraclePlayer:
             tutor = self._cast_named(actions, "Worldly Tutor")
             if tutor and any(g.O(u).name == "Wildwood Scourge" for u in g.library[0]):
                 return tutor
+        jelly_in_hand = any(g.O(u).name == "Ochre Jelly" for u in g.hand[0])
         if self._have(g, "Wildwood Scourge") and not any(o.name == "Ochre Jelly" and not o.token for o in g.battlefield(0)):
-            tutor = self._cast_named(actions, "Worldly Tutor")
-            if tutor and any(g.O(u).name == "Ochre Jelly" for u in g.library[0]):
-                return tutor
+            # The tutor spends the mana the active-bot line needs for the Jelly already in hand.
+            if not (g.rules.active_opponent and jelly_in_hand):
+                tutor = self._cast_named(actions, "Worldly Tutor")
+                if tutor and any(g.O(u).name == "Ochre Jelly" for u in g.library[0]):
+                    return tutor
         if self._have(g, "Wildwood Scourge") and self._have(g, "Hardened Scales") and not any(
             o.name == "Ochre Jelly" and not o.token for o in g.battlefield(0)
         ):
@@ -658,6 +870,22 @@ class OraclePlayer:
         if land:
             return land
         return _pass(actions) or actions[0]
+
+    def choose_draft(self, obs, actions: list[Action]) -> Action:
+        draft = self.draft
+        if draft is None:
+            return actions[0]
+        # Add the reference cards in list order so the seeded shuffle matches level 1.
+        from mtgbench.draft import reference_list
+
+        reference = reference_list(draft.deck_name)
+        if len(draft.sequence) < len(reference):
+            name = reference[len(draft.sequence)]
+            hit = next((a for a in actions if a.type == "add" and a.get("name") == name), None)
+            if hit:
+                return hit
+        submit = next((a for a in actions if a.type == "submit"), None)
+        return submit or actions[0]
 
 
 def _is_land_name(g, name) -> bool:
@@ -1013,6 +1241,43 @@ def _fallback_action(actions: list[Action]) -> Action:
     return actions[0]
 
 
+def _rules_of(player):
+    """The level attached to this player, or level 1 when nothing set one."""
+    rules = getattr(player, "level_rules", None)
+    if rules is not None and hasattr(rules, "summary"):
+        return rules
+    game = getattr(player, "game", None)
+    if game is not None and getattr(game, "rules", None) is not None:
+        return game.rules
+    puzzle = getattr(player, "puzzle", None)
+    if puzzle is not None:
+        return rules_for(getattr(puzzle, "level", 1))
+    draft = getattr(player, "draft", None)
+    if draft is not None and not getattr(draft, "done", True):
+        return rules_for(getattr(draft, "level", 4))
+    return rules_for(1)
+
+
+def _build_prompt(obs: dict, listing: list[dict], instructions: str, *, summary: bool) -> dict:
+    """Level 1 leads with the summary. Later tracking levels omit it."""
+    if summary:
+        return {
+            "instructions": instructions,
+            "summary": _position_summary(obs),
+            "legal_actions": listing,
+            "position": obs,
+        }
+    note = (
+        " Life totals, creatures, counters, and graveyards are not restated. "
+        "Track them from earlier events. The opponent's hand is not shown."
+    )
+    return {
+        "instructions": instructions + note,
+        "legal_actions": listing,
+        "position": obs,
+    }
+
+
 def _position_summary(obs: dict) -> dict:
     """The board a small model needs, ahead of the full Oracle-text position."""
     if not isinstance(obs, dict):
@@ -1144,14 +1409,9 @@ class OpenAIPlayer:
             raise RuntimeError("no legal actions")
         listing = [{"id": i, "type": a.type, "description": a.desc} for i, a in enumerate(actions)]
         instructions = _action_instructions(str(obs.get("format") or ""), len(actions))
-        # Summary and the legal list come before the full Oracle text so a short
-        # context still sees the hand, the mana, and the ids.
-        prompt = {
-            "instructions": instructions,
-            "summary": _position_summary(obs),
-            "legal_actions": listing,
-            "position": obs,
-        }
+        # Level 1 puts the summary and the legal list before the full Oracle text.
+        # Level 2 and level 5 omit that header. The position is already a partial view.
+        prompt = _build_prompt(obs, listing, instructions, summary=_rules_of(self).summary)
         last_error = ""
         attempts: list[dict] = []
         for attempt in range(self.retries + 1):

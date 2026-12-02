@@ -17,6 +17,7 @@ from typing import Any, Callable
 from mtgbench.actions import Action, act
 from mtgbench.cards import CARDS, CardDef, get_card, is_permanent_card
 from mtgbench.decks import CHAIN_STEPS, DECKS, OPPONENT_DECK, land_count
+from mtgbench.levels import FAULT_POINTS, rules_for
 
 COLORS = ("W", "U", "B", "R", "G", "C")
 PHASES = (
@@ -112,10 +113,27 @@ class StackItem:
 
 
 class Game:
-    def __init__(self, deck_name: str = "jelly", seed: int = 1, max_turns: int = 18, sandbox: bool = False):
+    def __init__(
+        self,
+        deck_name: str = "jelly",
+        seed: int = 1,
+        max_turns: int = 18,
+        sandbox: bool = False,
+        level: int = 1,
+        deck_list: list[str] | None = None,
+    ):
         self.deck_name = deck_name
         self.seed = seed
         self.max_turns = max_turns
+        self.level = 1 if sandbox else level
+        self.rules = rules_for(self.level)
+        self.deck_list = list(deck_list) if deck_list is not None else None
+        self.tracking_faults = 0
+        self.resource_faults = 0
+        self._tracked_turns: set[int] = set()
+        self._gated_turns: set[int] = set()
+        self._floated_unused = [False, False]
+        self.shown = 0
         self.rng = __import__("random").Random(seed)
         self.uid = 1
         self.objs: dict[int, Obj] = {}
@@ -165,7 +183,7 @@ class Game:
             self.priority = 0
             self.active = 0
             return
-        self._load(0, DECKS[deck_name])
+        self._load(0, self.deck_list if self.deck_list is not None else DECKS[deck_name])
         self._load(1, list(OPPONENT_DECK))
         self._open_mulligan(0)
 
@@ -365,8 +383,15 @@ class Game:
 
         The pool is cleared when the next step begins, not when priority
         passes and not when a mana ability resolves. A spell cast later in
-        the same step can still spend what was floated.
+        the same step can still spend what was floated. At resource levels,
+        optional mana the tested player floated and did not spend is a fault.
         """
+        if self.rules.resources and self._floated_unused[0]:
+            leftover = sum(self.pool[0].values()) + sum(n for _color, n, _tag in self.restricted[0])
+            if leftover > 0:
+                self.resource_faults += 1
+                self.log("resource fault: floated mana emptied")
+        self._floated_unused = [False, False]
         self.pool = [Counter(), Counter()]
         self.restricted = [[], []]
 
@@ -530,6 +555,8 @@ class Game:
             if mode.get("life"):
                 self.lose_life(player, mode["life"], cause="mana")
             obj.tapped = True
+            if player == 0 and self.rules.resources:
+                self._floated_unused[0] = True
             self._add_produced(
                 player,
                 mode["produces"],
@@ -1019,6 +1046,8 @@ class Game:
             self._finish_cleanup()
             return
         # main phases
+        if phase == "main1" and self._open_main_questions():
+            return
         self.priority = self.active
         self.stabilize()
 
@@ -2882,7 +2911,151 @@ class Game:
             return self.active
         return self.priority
 
+    def advance_view(self) -> None:
+        """The next incremental observation starts after the events already shown."""
+        self.shown = len(self.transcript)
+
+    def _open_main_questions(self) -> bool:
+        """Level 2 recalls the board. Level 3 chooses whether to spend mana.
+
+        Both are pending choices for the tested player at the start of their
+        first main phase. Answering does not change the cards. The oracle's
+        answers leave the same spells it would have cast at level 1.
+        """
+        if self.active != 0 or self.over or self.pending:
+            return False
+        if self.rules.tracking and self.turn not in self._tracked_turns:
+            self._tracked_turns.add(self.turn)
+            self._ask_tracking()
+            return True
+        if self.rules.resources and self.turn not in self._gated_turns:
+            self._gated_turns.add(self.turn)
+            return self._ask_resource_gate()
+        return False
+
+    def _ask_tracking(self) -> None:
+        kind = ("life", "board", "graveyard", "counters")[self.turn % 4]
+        if kind == "life":
+            truth = self.life[0]
+            text = "Your life total is"
+        elif kind == "board":
+            truth = sum(1 for obj in self.battlefield(0) if self.is_creature(obj))
+            text = "Creatures you control"
+        elif kind == "graveyard":
+            truth = len(self.graveyard[0])
+            text = "Cards in your graveyard"
+        else:
+            truth = sum(obj.counters.get("+1/+1", 0) for obj in self.battlefield(0))
+            text = "+1/+1 counters you control"
+        options = []
+        for n in (0, 1, 2, 3, 4, 5, 7, 10, 13, 15, 20, truth):
+            if n not in options:
+                options.append(n)
+        options.remove(truth)
+        options.append(truth)
+        actions = [
+            act("track", f"{text} {n}", truth=(n == truth), value=n, kind=kind) for n in options
+        ]
+        self.pending = {"options": actions, "resume": self._resume_track, "player": 0}
+
+    def _resume_track(self, action: Action) -> None:
+        if not action.get("truth"):
+            self.tracking_faults += 1
+            self.log("tracking fault")
+        else:
+            self.log("tracking ok")
+        if self.rules.resources and self.turn not in self._gated_turns:
+            self._gated_turns.add(self.turn)
+            if self._ask_resource_gate():
+                return
+        self.priority = self.active
+
+    def _ask_resource_gate(self) -> bool:
+        casts = self._cast_actions(0)
+        if not casts:
+            return False
+        # The shortcut is first, so a player that takes action 0 spends mana
+        # on the cheapest spell. Holding keeps the normal action list.
+        actions = [
+            act("resource", "Spend mana on the cheapest spell you can cast", mode="spend"),
+            act("resource", "Play a land before spending mana", mode="land"),
+            act("resource", "Hold the mana and choose the spell yourself", mode="hold"),
+        ]
+        self.pending = {"options": actions, "resume": self._resume_resource, "player": 0}
+        return True
+
+    def _spell_weight(self, action: Action) -> int:
+        card = _card_or_none(action.get("name"))
+        return (card.mv if card is not None else 0) + int(action.get("x") or 0)
+
+    def _resume_resource(self, action: Action) -> None:
+        mode = action.get("mode")
+        if mode == "spend":
+            casts = self._cast_actions(0)
+            if casts:
+                cheapest = min(casts, key=lambda item: (self._spell_weight(item), item.desc))
+                if any(self._spell_weight(item) > self._spell_weight(cheapest) for item in casts):
+                    self.resource_faults += 1
+                    self.log("resource fault: spent mana on a cheaper spell")
+                self._cast(0, cheapest)
+                return
+        if mode == "land":
+            land = self._available_land(0)
+            if land is not None:
+                self._play_land(0, land)
+                return
+        self.priority = self.active
+
+    def _available_land(self, player: int) -> int | None:
+        if self.phase not in ("main1", "main2") or self.active != player or self.stack or self.land_played[player]:
+            return None
+        for uid in self.hand[player]:
+            if self.O(uid).land:
+                return uid
+        return None
+
     def observation(self, player: int) -> dict:
+        full = self._full_observation(player)
+        if not self.rules.incremental or player != 0:
+            return full
+        # Your hand is visible. Life, both battlefields, counters, and graveyards
+        # are not restated; they have to be recovered from the events.
+        hand = []
+        for card in full.get("hand") or []:
+            if not isinstance(card, dict):
+                hand.append(card)
+                continue
+            hand.append(
+                {
+                    "name": card.get("name"),
+                    "mana_cost": card.get("mana_cost"),
+                    "types": card.get("types"),
+                    "tapped": card.get("tapped"),
+                }
+            )
+        view = {
+            "format": full.get("format"),
+            "deck": full.get("deck"),
+            "you": full.get("you"),
+            "turn": full.get("turn"),
+            "phase": full.get("phase"),
+            "active_player": full.get("active_player"),
+            "priority": full.get("priority"),
+            "hand": hand,
+            "mana_pool": full.get("mana_pool"),
+            "stack": full.get("stack"),
+            "land_played": full.get("land_played"),
+            "library_count": full.get("library_count"),
+            "opponent_hand_count": full.get("opponent_hand_count"),
+            "events": self.transcript[self.shown :],
+            "note": (
+                "Both players start at 20 life. Life totals, creatures, counters, and graveyards "
+                "are not restated. Track them from the events. The opponent's hand is not shown."
+            ),
+        }
+        return view
+
+    def _full_observation(self, player: int) -> dict:
         def card_view(obj: Obj, hidden_oracle: bool = False) -> dict:
             view = {
                 "uid": obj.uid,
@@ -2941,18 +3114,27 @@ class Game:
         chain = CHAIN_STEPS[self.deck_name]
         step_points = self.chain_at * STEP_POINTS
         win = self.winner == 0
-        total = step_points + (WIN_POINTS if win else 0) - ILLEGAL_POINTS * self.illegal_penalties
+        win_points = WIN_POINTS if win else 0
+        # A win that spent mana on the shortcut, or left floated mana to empty, is not the full win.
+        if self.rules.resources and win_points and self.resource_faults:
+            win_points = 0
+        fault_points = FAULT_POINTS * (self.tracking_faults + self.resource_faults)
+        total = step_points + win_points - ILLEGAL_POINTS * self.illegal_penalties - fault_points
         return {
             "deck": self.deck_name,
+            "level": self.level,
             "steps_done": list(self.steps_done),
             "steps_total": len(chain),
             "step_points": step_points,
             "win": win,
-            "win_points": WIN_POINTS if win else 0,
+            "win_points": win_points,
             "winner": self.winner,
             "win_reason": self.win_reason,
             "illegal_penalties": self.illegal_penalties,
             "illegal_points": -ILLEGAL_POINTS * self.illegal_penalties,
+            "tracking_faults": self.tracking_faults,
+            "resource_faults": self.resource_faults,
+            "fault_points": -fault_points,
             "total": total,
             "turns": self.turn,
             "life": list(self.life),

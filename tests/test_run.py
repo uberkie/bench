@@ -30,6 +30,8 @@ def test_committed_bench_toml_has_the_documented_defaults():
     assert cfg.out_dir == "results"
     assert cfg.verbose is False
     assert cfg.trace is True
+    assert cfg.start_level == 1
+    assert cfg.max_level == 5
 
 
 def test_tiny_parser_matches_the_stdlib_on_the_committed_file():
@@ -91,6 +93,34 @@ def test_max_tokens_and_think_are_validated(tmp_path: Path):
     word.write_text('trace = "true"\n', encoding="utf-8")
     with pytest.raises(ConfigError, match="trace must be true or false"):
         load_config(word)
+
+
+def test_levels_are_validated(tmp_path: Path):
+    low = tmp_path / "low.toml"
+    low.write_text("start_level = 0\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="start_level must be from 1 to 5"):
+        load_config(low)
+
+    high = tmp_path / "high.toml"
+    high.write_text("max_level = 6\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="max_level must be from 1 to 5"):
+        load_config(high)
+
+    backwards = tmp_path / "backwards.toml"
+    backwards.write_text("start_level = 4\nmax_level = 2\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="start_level 4 is above max_level 2"):
+        load_config(backwards)
+
+    word = tmp_path / "word.toml"
+    word.write_text('max_level = "5"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="max_level must be an integer"):
+        load_config(word)
+
+    omitted = tmp_path / "omit.toml"
+    omitted.write_text('player = "oracle"\n', encoding="utf-8")
+    cfg = load_config(omitted)
+    assert cfg.start_level == 1
+    assert cfg.max_level == 5
 
 
 def test_flags_are_rejected(capsys):
