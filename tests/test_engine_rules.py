@@ -177,18 +177,23 @@ def test_tapped_activations_are_offered_only_when_another_source_can_pay():
     garenbrig.add_hand(0, "Snakeskin Veil")
     garenbrig.apply(next(a for a in garenbrig.legal_actions() if a.get("kind") == "garenbrig"))
     assert all(land.tapped for land in forests)
-    assert garenbrig.observation(0)["restricted_mana"] == [{"color": "G", "amount": 6, "restriction": "creature"}]
-    assert "restricted_mana" in _position_summary(garenbrig.observation(0))
+    observed = garenbrig.observation(0)
+    assert observed["restricted_mana"] == [{"color": "G", "amount": 6, "restriction": "creature"}]
+    assert _position_summary(observed)["restricted_mana"] == observed["restricted_mana"]
     names = [a.get("name") for a in garenbrig.legal_actions()]
     assert "Llanowar Elves" in names
     assert "Snakeskin Veil" not in names
 
     den = Game("heliod", sandbox=True)
-    den.drop(0, "Den of the Bugbear")
+    den_land = den.drop(0, "Den of the Bugbear")
     assert not any(a.get("ability") == "den" for a in den.legal_actions())
-    for _ in range(3):
-        den.drop(0, "Mountain")
-    assert any(a.get("ability") == "den" for a in den.legal_actions())
+    mountains = [den.drop(0, "Mountain") for _ in range(3)]
+    # {3}{R} does not tap Den, so Den's own {T}: Add {R} is the fourth mana.
+    offered = next(a for a in den.legal_actions() if a.get("ability") == "den")
+    den.apply(offered)
+    assert any(item.name == "Den of the Bugbear" for item in den.stack)
+    assert den_land.tapped
+    assert all(land.tapped for land in mountains)
 
 
 def test_fabled_passage_searches_and_untaps_at_four_lands():
