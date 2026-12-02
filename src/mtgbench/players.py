@@ -1283,7 +1283,7 @@ def _position_summary(obs: dict) -> dict:
     if not isinstance(obs, dict):
         return {}
     summary: dict[str, Any] = {}
-    for key in ("turn", "phase", "life", "mana_pool", "active_player", "priority", "land_played"):
+    for key in ("turn", "phase", "life", "mana_pool", "restricted_mana", "active_player", "priority", "land_played"):
         if key in obs:
             summary[key] = obs.get(key)
     hand = obs.get("hand")

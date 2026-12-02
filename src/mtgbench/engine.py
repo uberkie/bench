@@ -481,7 +481,8 @@ class Game:
                         kind="spawn",
                     )
                 )
-            if obj.name == "Castle Garenbrig" and not obj.tapped:
+            # These tap the source, so its own mana ability cannot pay the cost.
+            if obj.name == "Castle Garenbrig" and not obj.tapped and self.can_pay(player, "{2}{G}{G}", exclude=obj.uid):
                 actions.append(
                     act(
                         "mana",
@@ -490,7 +491,7 @@ class Game:
                         kind="garenbrig",
                     )
                 )
-            if obj.name == "Cascading Cataracts" and not obj.tapped:
+            if obj.name == "Cascading Cataracts" and not obj.tapped and self.can_pay(player, "{5}", exclude=obj.uid):
                 actions.append(
                     act(
                         "mana",
@@ -681,6 +682,24 @@ class Game:
     def can_pay(self, player: int, cost: str, x: int = 0, for_creature: bool = False, reduction: int = 0, exclude: int | None = None) -> bool:
         return self._mana_plan(player, cost, x, for_creature, reduction, exclude) is not None
 
+    def _ability_exclude(self, source: Obj | None, taps: bool) -> int | None:
+        """A cost that taps its source cannot be paid by that source's mana ability.
+
+        Mana abilities are activated before costs are paid. Tapping the source
+        for mana leaves it tapped, so it cannot also pay {T}. Sacrificing a
+        different permanent does not have that problem: it can tap for mana and
+        then be sacrificed.
+        """
+        if taps and source is not None:
+            return source.uid
+        return None
+
+    def can_pay_ability(self, player: int, cost: str, source: Obj | None = None, *, taps: bool = False, for_creature: bool = False) -> bool:
+        return self.can_pay(player, cost, for_creature=for_creature, exclude=self._ability_exclude(source, taps))
+
+    def pay_ability(self, player: int, cost: str, source: Obj | None = None, *, taps: bool = False, for_creature: bool = False) -> bool:
+        return self.pay(player, cost, for_creature=for_creature, exclude=self._ability_exclude(source, taps))
+
     def pay(self, player: int, cost: str, x: int = 0, for_creature: bool = False, reduction: int = 0, exclude: int | None = None) -> bool:
         plan = self._mana_plan(player, cost, x, for_creature, reduction, exclude)
         if plan is None:
@@ -703,19 +722,18 @@ class Game:
         needs = Counter(colored)
         pool = self.pool[player]
         for color in list(needs):
-            use = min(pool[color], needs[color])
-            pool[color] -= use
+            use = _debit(pool, color, needs[color])
             needs[color] -= use
         for pair in hybrid:
             for color in pair:
-                if color != "P" and needs_pair_unpaid(pair, needs) and pool[color] > 0:
-                    pool[color] -= 1
+                if color != "P" and needs_pair_unpaid(pair, needs) and pool.get(color, 0) > 0:
+                    _debit(pool, color, 1)
                     mark_hybrid_paid(needs, pair)
                     break
         for color in ("C", "W", "U", "B", "R", "G"):
-            use = min(pool[color], generic)
-            pool[color] -= use
-            generic -= use
+            if generic <= 0:
+                break
+            generic -= _debit(pool, color, generic)
         still = []
         for color, n, tag in self.restricted[player]:
             if tag == "creature" and not for_creature:
@@ -981,6 +999,10 @@ class Game:
         self.empty_pools()
         self.combat_locked = False
         if phase == "untap":
+            # CR 502.3: only the active player untaps. A permanent tapped on its
+            # controller's turn stays tapped through the opponent's turn, and it
+            # untaps on its controller's next untap step. Summoning sickness ends
+            # for that player at the same time. The battlefield view reads obj.tapped.
             for obj in self.battlefield(self.active):
                 obj.tapped = False
                 obj.sick = False
@@ -1849,11 +1871,12 @@ class Game:
             if item.targets and self.on_bf(item.targets[0]):
                 self.destroy(self.O(item.targets[0]))
         elif name == "Snakeskin Veil":
+            # The counter is a real +1/+1 counter, so Hardened Scales, Branching
+            # Evolution, and Wildwood Scourge see it. Hexproof lasts until cleanup.
             if item.targets and self.on_bf(item.targets[0]):
                 tgt = self.O(item.targets[0])
-                tgt.temp_pt[0] += 1
-                tgt.temp_pt[1] += 1
                 tgt.temp_flags.add("hexproof")
+                self.put_counters(tgt, 1, "snakeskin")
         elif name == "Loran's Escape":
             if item.targets and self.on_bf(item.targets[0]):
                 tgt = self.O(item.targets[0])
@@ -1947,7 +1970,7 @@ class Game:
                         )
             if obj.name == "Evolutionary Leap":
                 for c in self.battlefield(player):
-                    if self.is_creature(c) and self.can_pay(player, "{G}"):
+                    if self.is_creature(c) and self.can_pay_ability(player, "{G}", obj, taps=False):
                         actions.append(
                             act(
                                 "activate",
@@ -1957,7 +1980,7 @@ class Game:
                                 target=c.uid,
                             )
                         )
-            if obj.name == "Heliod, Sun-Crowned" and self.can_pay(player, "{1}{W}"):
+            if obj.name == "Heliod, Sun-Crowned" and self.can_pay_ability(player, "{1}{W}", obj, taps=False):
                 for c in self.battlefield(player):
                     if self.is_creature(c) and c.uid != obj.uid:
                         actions.append(
@@ -1969,7 +1992,7 @@ class Game:
                                 target=c.uid,
                             )
                         )
-            if obj.name == "Alseid of Life's Bounty" and self.can_pay(player, "{1}"):
+            if obj.name == "Alseid of Life's Bounty" and self.can_pay_ability(player, "{1}", obj, taps=False):
                 for c in self.battlefield(player):
                     if self.is_creature(c) or "Enchantment" in c.types:
                         for color in COLORS[:5]:
@@ -1983,22 +2006,31 @@ class Game:
                                     color=color,
                                 )
                             )
-            if obj.name == "Mind Stone" and not obj.tapped and self.can_pay(player, "{1}", exclude=obj.uid):
+            if obj.name == "Mind Stone" and not obj.tapped and self.can_pay_ability(player, "{1}", obj, taps=True):
                 actions.append(act("activate", "Crack Mind Stone", source=obj.uid, ability="mindstone"))
-            if obj.name == "Food" and not obj.tapped and self.can_pay(player, "{2}"):
+            if obj.name == "Food" and not obj.tapped and self.can_pay_ability(player, "{2}", obj, taps=True):
                 actions.append(act("activate", "Sacrifice Food for 3 life", source=obj.uid, ability="food"))
-            if obj.name == "Tomb of the Spirit Dragon" and not obj.tapped and self.can_pay(player, "{2}"):
+            if obj.name == "Tomb of the Spirit Dragon" and not obj.tapped and self.can_pay_ability(player, "{2}", obj, taps=True):
                 actions.append(act("activate", "Tomb of the Spirit Dragon gains life", source=obj.uid, ability="tomb"))
-            if obj.name == "Castle Ardenvale" and not obj.tapped and self.can_pay(player, "{2}{W}{W}"):
+            if obj.name == "Castle Ardenvale" and not obj.tapped and self.can_pay_ability(player, "{2}{W}{W}", obj, taps=True):
                 actions.append(act("activate", "Castle Ardenvale makes a Human", source=obj.uid, ability="ardenvale"))
-            if obj.name == "Den of the Bugbear" and self.can_pay(player, "{3}{R}"):
+            if obj.name == "Den of the Bugbear" and self.can_pay_ability(player, "{3}{R}", obj, taps=False):
                 actions.append(act("activate", "Animate Den of the Bugbear", source=obj.uid, ability="den"))
-            if obj.name == "Ramunap Ruins" and not obj.tapped and self.can_pay(player, "{2}{R}{R}"):
+            if obj.name == "Ramunap Ruins" and not obj.tapped and self.can_pay_ability(player, "{2}{R}{R}", obj, taps=True):
                 deserts = [o.uid for o in self.battlefield(player) if "Desert" in o.subtypes or o.name == "Ramunap Ruins"]
                 for d in deserts:
                     actions.append(
                         act("activate", "Ramunap Ruins deals 2", source=obj.uid, ability="ramunap", target=d)
                     )
+            if obj.name == "Fabled Passage" and not obj.tapped:
+                actions.append(
+                    act(
+                        "activate",
+                        f"Sacrifice Fabled Passage, object {obj.uid}: search for a basic land",
+                        source=obj.uid,
+                        ability="passage",
+                    )
+                )
             if obj.name == "Ugin's Labyrinth" and obj.imprint and not obj.tapped:
                 actions.append(act("activate", "Return imprinted card from Ugin's Labyrinth", source=obj.uid, ability="labyrinth_return"))
         # graveyard activate Gryff
@@ -2037,18 +2069,18 @@ class Game:
             item = StackItem("activated", player, src.uid, "Witch's Oven", action.desc, data={"food": n})
             self.stack.append(item)
         elif ability == "leap":
-            if not self.pay(player, "{G}"):
+            if not self.pay_ability(player, "{G}", src, taps=False):
                 return
             self.sacrifice(self.O(action.get("target")), player)
             self.stack.append(StackItem("activated", player, src.uid, "Evolutionary Leap", action.desc))
         elif ability == "heliod":
-            if not self.pay(player, "{1}{W}"):
+            if not self.pay_ability(player, "{1}{W}", src, taps=False):
                 return
             self.stack.append(
                 StackItem("activated", player, src.uid, "Heliod, Sun-Crowned", action.desc, targets=(action.get("target"),))
             )
         elif ability == "alseid":
-            if not self.pay(player, "{1}"):
+            if not self.pay_ability(player, "{1}", src, taps=False):
                 return
             self.sacrifice(src, player)
             self.stack.append(
@@ -2063,38 +2095,45 @@ class Game:
                 )
             )
         elif ability == "mindstone":
-            if not self.pay(player, "{1}"):
+            if src.tapped or not self.pay_ability(player, "{1}", src, taps=True):
                 return
             src.tapped = True
             self.sacrifice(src, player)
             self.stack.append(StackItem("activated", player, source_uid, "Mind Stone", action.desc))
         elif ability == "food":
-            if not self.pay(player, "{2}"):
+            if src.tapped or not self.pay_ability(player, "{2}", src, taps=True):
                 return
             src.tapped = True
             self.sacrifice(src, player)
             self.stack.append(StackItem("activated", player, source_uid, "Food", action.desc))
         elif ability == "tomb":
-            if not self.pay(player, "{2}"):
+            if src.tapped or not self.pay_ability(player, "{2}", src, taps=True):
                 return
             src.tapped = True
             self.stack.append(StackItem("activated", player, source_uid, "Tomb of the Spirit Dragon", action.desc))
         elif ability == "ardenvale":
-            if not self.pay(player, "{2}{W}{W}"):
+            if src.tapped or not self.pay_ability(player, "{2}{W}{W}", src, taps=True):
                 return
             src.tapped = True
             self.stack.append(StackItem("activated", player, source_uid, "Castle Ardenvale", action.desc))
         elif ability == "den":
-            if not self.pay(player, "{3}{R}"):
+            # {3}{R} does not tap Den, so Den's own {T}: Add {R} may pay for it.
+            if not self.pay_ability(player, "{3}{R}", src, taps=False):
                 return
             self.stack.append(StackItem("activated", player, source_uid, "Den of the Bugbear", action.desc))
         elif ability == "ramunap":
-            if not self.pay(player, "{2}{R}{R}"):
+            if src.tapped or not self.pay_ability(player, "{2}{R}{R}", src, taps=True):
                 return
             src.tapped = True
             desert = self.O(action.get("target"))
             self.sacrifice(desert, player)
             self.stack.append(StackItem("activated", player, source_uid, "Ramunap Ruins", action.desc))
+        elif ability == "passage":
+            if src.zone != "battlefield" or src.tapped:
+                return
+            src.tapped = True
+            self.sacrifice(src, player)
+            self.stack.append(StackItem("activated", player, source_uid, "Fabled Passage", action.desc))
         elif ability == "labyrinth_return":
             src.tapped = True
             self.stack.append(StackItem("activated", player, source_uid, "Ugin's Labyrinth", action.desc))
@@ -2150,6 +2189,8 @@ class Game:
                 den.subtypes.add("Goblin")
         elif item.name == "Ramunap Ruins":
             self.hurt_player(1 - p, 2, source=None, lifelink_controller=None)
+        elif item.name == "Fabled Passage":
+            self._passage_search(p)
         elif item.name == "Ugin's Labyrinth":
             if item.source and self.on_bf(item.source):
                 lab = self.O(item.source)
@@ -2167,6 +2208,44 @@ class Game:
                     self.enter(aura, p, attached=item.targets[0])
         elif item.name == "Reinforced Ronin":
             self._draw(p)
+
+    def _passage_search(self, player: int) -> None:
+        """Search for a basic, put it onto the battlefield tapped, then untap it at four lands.
+
+        The sacrificed Passage is already in the graveyard. The land that
+        enters counts toward the four. Failing to find still shuffles.
+        """
+        basics = [uid for uid in self.library[player] if self.O(uid).basic]
+        if not basics:
+            self.rng.shuffle(self.library[player])
+            self.log("Fabled Passage finds nothing")
+            return
+        options = [
+            act("choose", f"Fabled Passage finds {self.O(uid).name}", decline=False, targets=(uid,), data={})
+            for uid in basics
+        ]
+        options.append(act("choose", "Fabled Passage finds nothing", decline=True, targets=(), data={}))
+
+        def resume(action: Action):
+            if action.get("decline"):
+                self.rng.shuffle(self.library[player])
+                self.log("Fabled Passage finds nothing")
+                return
+            uid = action.get("targets")[0]
+            if uid not in self.library[player]:
+                return
+            self.library[player].remove(uid)
+            self.rng.shuffle(self.library[player])
+            card = self.O(uid)
+            card.tapped = True
+            self.enter(card, player)
+            if sum(1 for obj in self.battlefield(player) if obj.land) >= 4:
+                card.tapped = False
+                self.log(f"Fabled Passage untaps {card.name}")
+            else:
+                self.log(f"Fabled Passage puts {card.name} onto the battlefield tapped")
+
+        self.pending = {"options": options, "resume": resume, "player": player}
 
     def _leap_reveal(self, player: int) -> None:
         bottom = []
@@ -3047,6 +3126,7 @@ class Game:
             "land_played": full.get("land_played"),
             "library_count": full.get("library_count"),
             "opponent_hand_count": full.get("opponent_hand_count"),
+            "restricted_mana": full.get("restricted_mana"),
             "events": self.transcript[self.shown :],
             "note": (
                 "Both players start at 20 life. Life totals, creatures, counters, and graveyards "
@@ -3086,7 +3166,8 @@ class Game:
             "active_player": "you" if self.active == player else "opponent",
             "priority": "you" if self.priority == player else "opponent",
             "life": {"you": self.life[you], "opponent": self.life[opp]},
-            "mana_pool": dict(self.pool[you]),
+            "mana_pool": self._mana_view(you),
+            "restricted_mana": self._restricted_view(you),
             "land_played": self.land_played[you],
             "hand": [card_view(self.O(u)) for u in self.hand[you]],
             "battlefield": {
@@ -3150,7 +3231,20 @@ class Game:
 
     def give_mana(self, player: int, **mana: int) -> None:
         for c, n in mana.items():
-            self.pool[player][c] += n
+            if n:
+                self.pool[player][c] += n
+
+    def _mana_view(self, player: int) -> dict[str, int]:
+        """Mana actually in the pool. Spent and empty colors are omitted."""
+        return {color: amount for color, amount in self.pool[player].items() if amount > 0}
+
+    def _restricted_view(self, player: int) -> list[dict]:
+        """Mana that can be spent only for the recorded purpose, such as Garenbrig's."""
+        return [
+            {"color": color, "amount": amount, "restriction": tag}
+            for color, amount, tag in self.restricted[player]
+            if amount > 0
+        ]
 
     def add_hand(self, player: int, name: str) -> Obj:
         obj = self.make(name, player)
@@ -3164,6 +3258,20 @@ def _card_or_none(name: str | None) -> CardDef | None:
     if not name or name not in CARDS:
         return None
     return CARDS[name]
+
+
+def _debit(pool: Counter, color: str, amount: int) -> int:
+    """Remove mana from the pool without leaving a zero-mana entry behind."""
+    have = pool.get(color, 0)
+    use = min(have, amount)
+    if use <= 0:
+        return 0
+    left = have - use
+    if left > 0:
+        pool[color] = left
+    else:
+        del pool[color]
+    return use
 
 
 def _mana_symbols(produces: dict) -> str:
