@@ -474,7 +474,7 @@ _add(
         1,
         ["Instant"],
         [],
-        "Target creature you control gets +1/+1 and gains hexproof until end of turn.",
+        "Put a +1/+1 counter on target creature you control. It gains hexproof until end of turn.",
         colors=["G"],
     )
 )
